@@ -5,6 +5,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Sync the embedded Computer Use backend to v0.7.67. On GNOME Wayland, `type_text` now preserves newlines and types CRLF as a single Return.
+
 ### Fixed
 
 - Synchronize the embedded Computer Use backend through standalone v0.7.66.
