@@ -1,6 +1,8 @@
 "use strict";
 
 const PATCH_MARKER = "codex-linux-global-dictation-v3";
+const { webviewAssetPatch } = require("../../scripts/patches/descriptor.js");
+const { applyHyprlandOverlayPatch } = require("./hyprland-overlay.js");
 const {
   insertBeforeRegistration,
   installPortalBackend,
@@ -10,6 +12,30 @@ const {
   replaceInRegistrationModule,
 } = require("../../scripts/patches/lib/global-shortcuts-portal.js");
 const IDENT = "[A-Za-z_$][\\w$]*";
+
+const DICTATION_SCOPE_NEEDLES = ["dictation.composer", "dictation.chatgpt", "dictation.global", "os-global"];
+const DICTATION_SCOPE_SELECTOR = new RegExp(
+  `return${literal("linux")}===(?<platform>${IDENT})\\?` +
+    `(?<get>${IDENT})\\((?<capability>${IDENT}\\.${IDENT}),\\{name:${literal("dictation.composer")}\\}\\)\\.isCapable\\|\\|` +
+    `\\k<get>\\(\\k<capability>,\\{name:${literal("dictation.chatgpt")}\\}\\)\\.isCapable\\?${literal("app")}:null:` +
+    `\\(${literal("darwin")}===\\k<platform>\\|\\|${literal("win32")}===\\k<platform>\\)&&` +
+    `(?<globalCapability>\\k<get>\\(\\k<capability>,\\{name:${literal("dictation.global")}\\}\\)\\.isCapable)\\?${literal("os-global")}:null`,
+  "gu",
+);
+
+function applyLinuxGlobalDictationSettingsPatch(source) {
+  const matches = [...source.matchAll(DICTATION_SCOPE_SELECTOR)];
+  if (matches.length > 1) {
+    throw new Error("Ambiguous dictation shortcut scope selector");
+  }
+  if (matches.length === 0) return source;
+
+  const { index, groups: { platform, globalCapability } } = matches[0];
+  // Keep the upstream in-app fallback when the global service is unavailable.
+  return source.slice(0, index) +
+    `return"linux"===${platform}&&${globalCapability}?"os-global":` +
+    source.slice(index + "return".length);
+}
 
 function warn(message) {
   console.warn(`WARN: ${message} - skipping Linux global dictation patch`);
@@ -155,7 +181,7 @@ function applyLinuxGlobalDictationMainProcessPatch(source) {
 
     replace(
       new RegExp(
-        `function (${IDENT})\\((${IDENT})\\)\\{(?=if\\(${platformIs("win32")}&&${IDENT}\\(\\2\\)\\)return[\\s\\S]{0,220}?;let ${IDENT}=${IDENT}\\(\\2,process\\.platform,\\{allowUnmodified:!0\\}\\))`,
+        `function (${IDENT})\\((${IDENT})\\)\\{(?=[\\s\\S]{0,160}?if\\(${platformIs("win32")}&&${IDENT}\\(\\2\\)\\)return[\\s\\S]{0,220}?;let ${IDENT}=${IDENT}\\(\\2,process\\.platform,\\{allowUnmodified:!0\\}\\))`,
         "u",
       ),
       (_original, functionName, accelerator) =>
@@ -228,9 +254,27 @@ const descriptors = [
     order: 145,
     apply: applyLinuxGlobalDictationMainProcessPatch,
   },
+  {
+    id: "linux-global-dictation-hyprland-overlay",
+    phase: "main-bundle",
+    order: 146,
+    enforceWhenEnabled: false,
+    apply: applyHyprlandOverlayPatch,
+  },
+  webviewAssetPatch({
+    id: "linux-global-dictation-settings",
+    phase: "webview-asset",
+    order: 20_150,
+    ciPolicy: "optional",
+    assetNeedles: DICTATION_SCOPE_NEEDLES,
+    missingDescription: "dictation shortcut scope bundle",
+    skipDescription: "Linux global dictation settings",
+    apply: applyLinuxGlobalDictationSettingsPatch,
+  }),
 ];
 
 module.exports = {
   applyLinuxGlobalDictationMainProcessPatch,
+  applyLinuxGlobalDictationSettingsPatch,
   descriptors,
 };

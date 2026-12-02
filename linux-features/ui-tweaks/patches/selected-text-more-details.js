@@ -274,7 +274,7 @@ function functionAt(source, start) {
     source: source.slice(start, end + 1) };
 }
 
-function containingFunction(source, marker, from = 0, to = source.length) {
+function functionsContainingMarker(source, marker, from = 0, to = source.length) {
   const functions = new Map();
   let index = source.indexOf(marker, from);
   while (index >= 0 && index < to) {
@@ -291,8 +291,13 @@ function containingFunction(source, marker, from = 0, to = source.length) {
     }
     index = source.indexOf(marker, index + 1);
   }
-  if (functions.size !== 1) throw new Error(`Expected one ${marker} function, found ${functions.size}`);
-  return [...functions.values()][0];
+  return [...functions.values()];
+}
+
+function containingFunction(source, marker, from = 0, to = source.length) {
+  const functions = functionsContainingMarker(source, marker, from, to);
+  if (functions.length !== 1) throw new Error(`Expected one ${marker} function, found ${functions.length}`);
+  return functions[0];
 }
 
 function containingNamedFunction(source, marker, from = 0, to = source.length) {
@@ -383,7 +388,7 @@ function quickChatContract(source, modules) {
   const offset = quick.start;
   const factoryHeader = uniqueMatch(quickText,
     `function (${IDENT})\\((${IDENT}),\\{projectId:${IDENT}=null,projectName:${IDENT}=null,` +
-      `preservePreviousSession:${IDENT}=!1,(?:previewSession:${IDENT},)?\\.\\.\\.${IDENT}\\}=\\{\\}\\)`,
+      `preservePreviousSession:${IDENT}=!1,pageOwnerKey:${IDENT},previewSession:${IDENT},\\.\\.\\.${IDENT}\\}=\\{\\}\\)`,
     "Quick Chat factory");
   const factory = functionAt(source, offset + factoryHeader.index);
   const scope = escapeRegExp(factoryHeader[2]);
@@ -394,7 +399,7 @@ function quickChatContract(source, modules) {
   const normalizationEnd = escapeRegExp(NORMALIZE_SPAN_END);
   const constructor = uniqueMatch(factory.source,
     `\\((?:${normalizationPrefix})?function\\((${IDENT}),\\{conversationId:${IDENT}=\\(0,${MEMBER}\\)\\(\\),contextSourceThread:${IDENT}=null,` +
-      `projectId:${IDENT}=null,projectName:${IDENT}=null,preservePreviousSession:${IDENT}=!1(?:,previewSession:${IDENT})?\\}=\\{\\}\\)\\{`,
+      `projectId:${IDENT}=null,projectName:${IDENT}=null,preservePreviousSession:${IDENT}=!1,pageOwnerKey:${IDENT},previewSession:${IDENT}\\}=\\{\\}\\)\\{`,
     "Quick Chat session constructor");
   const constructorStart = factory.start + constructor.index + constructor[0].indexOf("function");
   const create = functionAt(source, constructorStart);
@@ -402,8 +407,10 @@ function quickChatContract(source, modules) {
   if (!afterCreate.startsWith(`)(${factoryHeader[2]},{contextSourceThread:`)) {
     throw new Error("Quick Chat session constructor call drifted");
   }
+  // The constructor reads the previous session atom, then writes the new
+  // session through a module-level helper.
   const session = uniqueMatch(create.source,
-    `(${IDENT})\\.set\\((${IDENT}),\\{contextSourceThread:${IDENT},conversationId:${IDENT},hasConversation:!1,`,
+    `let ${IDENT}=(${IDENT})\\.get\\((${IDENT})\\);[\\s\\S]{0,300}?\\{contextSourceThread:${IDENT},conversationId:${IDENT},hasConversation:!1,`,
     "Quick Chat session atom")[2];
   const host = uniqueMatch(factory.source, `hostId:${IDENT}\\.get\\((${MEMBER}),${IDENT}\\)`, "source host atom")[1];
   const visibility = uniqueMatch(factory.source,
@@ -411,25 +418,20 @@ function quickChatContract(source, modules) {
     "Quick Chat visibility helper")[1];
   const context = containingFunction(source,
     "Reply to the user query using the following additional context from their Codex conversation:", quick.start, quick.end);
-  let contextWrapper;
-  if (context.name != null) {
-    contextWrapper = uniqueMatch(quickText,
-      `function (${IDENT})\\((${IDENT}),(${IDENT})\\)\\{return ${escapeRegExp(context.name)}\\(\\2,` +
-        `\\{isBackgroundSubagentsEnabled:!0,sourceThread:\\3\\}\\)\\}`,
-      "Quick Chat source-context helper")[1];
-  } else {
-    const owner = containingNamedFunction(source,
-      "Reply to the user query using the following additional context from their Codex conversation:", quick.start, quick.end);
-    const ownerParams = source.slice(owner.start, owner.paramsEnd);
-    const params = new RegExp(`^function ${escapeRegExp(owner.name)}\\((${IDENT}),(${IDENT})\\)$`, "u").exec(ownerParams);
-    if (
-      params == null ||
-      !owner.source.endsWith(`}(${params[1]},{isBackgroundSubagentsEnabled:!0,sourceThread:${params[2]}})}`)
-    ) {
-      throw new Error("Quick Chat source-context helper drifted");
-    }
-    contextWrapper = owner.name;
+  // The context builder is an anonymous function invoked by its named
+  // two-argument wrapper.
+  if (context.name != null) throw new Error("Quick Chat source-context builder drifted");
+  const owner = containingNamedFunction(source,
+    "Reply to the user query using the following additional context from their Codex conversation:", quick.start, quick.end);
+  const ownerParams = source.slice(owner.start, owner.paramsEnd);
+  const params = new RegExp(`^function ${escapeRegExp(owner.name)}\\((${IDENT}),(${IDENT})\\)$`, "u").exec(ownerParams);
+  if (
+    params == null ||
+    !owner.source.endsWith(`}(${params[1]},{isBackgroundSubagentsEnabled:!0,sourceThread:${params[2]}})}`)
+  ) {
+    throw new Error("Quick Chat source-context helper drifted");
   }
+  const contextWrapper = owner.name;
   const accountContext = containingFunction(source, "Context window or account changed", quick.start, quick.end);
   const account = uniqueMatch(accountContext.source,
     `let (${IDENT})=${IDENT}\\.get\\((${MEMBER})\\);if\\(null==\\1\\)return null;`, "context account guard")[2];
@@ -466,8 +468,9 @@ function nativeSubmissionContract(source, modules) {
   const followText = moduleSource(source, follow);
   const lock = uniqueMatch(followText, lockPattern, "ChatGPT native submission locks");
   const sendCall = uniqueMatch(followText,
-    `await \\(0,(${IDENT})\\.submitChatGPTCompletion\\)\\(${escapeRegExp(lock[2])},\\{[^{}]*model:` +
-      `${escapeRegExp(lock[9])}\\.slug,[^{}]*thinkingEffort:${escapeRegExp(lock[9])}\\.thinkingEffort,`,
+    `await \\(0,(${IDENT})\\.submitChatGPTCompletion\\)\\(${escapeRegExp(lock[2])},\\{` +
+      `[\\s\\S]{0,1600}?model:${escapeRegExp(lock[9])}\\.slug,` +
+      `[\\s\\S]{0,1600}?thinkingEffort:${escapeRegExp(lock[9])}\\.thinkingEffort,`,
     "ChatGPT native submission call");
   const sendId = requiredModuleId(source, follow, sendCall[1]);
   const sendModule = modules.find((module) => module.id === sendId);
@@ -477,18 +480,35 @@ function nativeSubmissionContract(source, modules) {
     "ChatGPT submission export")[1];
   const send = namedFunction(source, exported, sendModule.start, sendModule.end);
   if (!send.source.includes("Lockdown mode blocks connector approvals") ||
-      !send.source.includes("extraDeveloperInstructions:") || !send.source.includes("messageMetadata:") ||
-      !send.source.includes("requireResponseAcceptance:") || !send.source.includes("isRequestCurrent:")) {
+      !send.source.includes("extraDeveloperInstructions:") || !send.source.includes("messageMetadata:")) {
     throw new Error("ChatGPT submission context contract drifted");
+  }
+  // The sender forwards requireResponseAcceptance and isRequestCurrent through
+  // its rest input to the dispatch module that owns response acceptance.
+  const rest = uniqueMatch(send.source, `,\\.\\.\\.(${IDENT})\\}\\)\\{`,
+    "ChatGPT submission rest input")[1];
+  const delegate = uniqueMatch(send.source,
+    `await \\(0,(${IDENT})\\.${IDENT}\\)\\(${escapeRegExp(lock[2])},\\{\\.\\.\\.${escapeRegExp(rest)},`,
+    "ChatGPT submission delegate");
+  const dispatchId = requiredModuleId(source, sendModule, delegate[1]);
+  const dispatchModule = modules.find((module) => module.id === dispatchId);
+  if (dispatchModule == null) {
+    throw new Error("ChatGPT dispatch module is not part of the Quick Chat runtime chunk");
   }
   const blocked = uniqueMatch(send.source, `!${IDENT}&&${IDENT}\\.get\\((${MEMBER})\\)\\)throw new `,
     "ChatGPT submission guard")[1];
-  const dispatch = containingFunction(source, "gizmoEditor??", sendModule.start, sendModule.end);
-  if (!/\.isEventStream&&[A-Za-z_$][\w$]*\.requireResponseAcceptance[^;]{0,100}\?\.resolve\(null\)/u.test(dispatch.source)) {
-    throw new Error("ChatGPT response acceptance contract drifted");
+  // The native sender no longer normalizes gizmoEditor with `??`. Locate the
+  // nested dispatch owner through the unique response-acceptance resolution,
+  // not the same property in the outer sender's argument destructure.
+  const acceptancePattern = /\.isEventStream&&[A-Za-z_$][\w$]*\.requireResponseAcceptance[^;]{0,100}\?\.resolve\(null\)/u;
+  const dispatches = functionsContainingMarker(source, "requireResponseAcceptance", dispatchModule.start, dispatchModule.end)
+    .filter((owner) => acceptancePattern.test(owner.source));
+  if (dispatches.length !== 1) {
+    throw new Error(`Expected one ChatGPT response acceptance function, found ${dispatches.length}`);
   }
+  const [dispatch] = dispatches;
   const reference = (member) => memberReference(source, follow, member, modules);
-  return { sendModule, dispatch, send: `${RUNTIME_REQUIRE}(${JSON.stringify(sendId)}).submitChatGPTCompletion`,
+  return { dispatchModule, dispatch, send: `${RUNTIME_REQUIRE}(${JSON.stringify(sendId)}).submitChatGPTCompletion`,
     blocked: memberReference(source, sendModule, blocked, modules), status: reference(lock[3]), busy: reference(lock[6]),
     submitting: reference(lock[7]), stopping: reference(lock[8]), model: reference(lock[10]) };
 }
@@ -498,8 +518,10 @@ function runtimeContract(source) {
   const quick = quickChatContract(source, modules);
   const native = nativeSubmissionContract(source, modules);
   const requireName = assertRequireVisible(source, quick.module);
-  if (declaresTopLevel(topLevelSkeleton(source, native.sendModule), "codexLinuxQuickChatTraceCallback")) {
-    throw new Error("Native sender already declares the trace helper");
+  // The trace helper must be declared in the module that owns the traced
+  // dispatch function, which is not the exported sender module.
+  if (declaresTopLevel(topLevelSkeleton(source, native.dispatchModule), "codexLinuxQuickChatTraceCallback")) {
+    throw new Error("Native dispatch module already declares the trace helper");
   }
   const bindings = { capability: quick.capability, blocked: native.blocked, account: quick.account,
     session: quick.session, host: quick.host,
@@ -507,7 +529,7 @@ function runtimeContract(source) {
     show: quick.show, context: quick.context, send: native.send, model: native.model, status: native.status,
     busy: native.busy, submitting: native.submitting, stopping: native.stopping };
   const prelude = `var ${RUNTIME_REQUIRE}=${requireName};const ${CREATE_SESSION}=${quick.createSource};`;
-  return { modules, quick: quick.module, sendModule: native.sendModule, dispatch: native.dispatch, bindings, prelude };
+  return { modules, quick: quick.module, dispatchModule: native.dispatchModule, dispatch: native.dispatch, bindings, prelude };
 }
 
 function runtimeSource(bindings, prelude = "") {
@@ -831,7 +853,7 @@ function patchUpstream(chunks, references = []) {
   if (trace.applied) throw new Error("Mixed native sender trace");
   edits.get(runtimeName).push(
     { start: contract.dispatch.start, end: contract.dispatch.end, text: trace.source },
-    { start: contract.sendModule.bodyEnd, end: contract.sendModule.bodyEnd, text: span(nativeTraceHelperSource()) },
+    { start: contract.dispatchModule.bodyEnd, end: contract.dispatchModule.bodyEnd, text: span(nativeTraceHelperSource()) },
     { start: contract.quick.bodyEnd, end: contract.quick.bodyEnd, text: span(runtimeSource(contract.bindings, contract.prelude)) },
   );
   const allChunks = [...names.map((name) => chunks[name]), ...references];
