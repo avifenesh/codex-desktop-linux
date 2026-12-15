@@ -61,7 +61,23 @@ fn read_exe_link(pid: u32) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use anyhow::Result;
-    use std::process::Command;
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+
+    const HELPER_TEST: &str = "liveness::tests::replaced_app_helper_waits_for_stdin";
+    const HELPER_ENV: &str = "CODEX_UPDATER_LIVENESS_HELPER";
+
+    /// Stands in for the running app in the test below: a copy of this test
+    /// binary runs only this test and blocks until the test kills it.
+    #[test]
+    #[ignore = "helper process for running_app_is_still_detected_after_its_executable_is_replaced"]
+    fn replaced_app_helper_waits_for_stdin() {
+        if std::env::var_os(HELPER_ENV).is_some() {
+            let _ = std::io::stdin().read(&mut [0u8; 1]);
+        }
+    }
 
     #[test]
     fn current_process_is_not_mistaken_for_electron() -> Result<()> {
@@ -81,12 +97,36 @@ mod tests {
     fn running_app_is_still_detected_after_its_executable_is_replaced() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let app = temp.path().join("ChatGPT");
-        // Copy in a child process so no writable descriptor for the new
-        // executable exists in the parallel test runner, where another
-        // thread's fork could inherit it and make the spawn fail with ETXTBSY.
-        let copied = Command::new("cp").arg("/bin/sleep").arg(&app).status()?;
-        anyhow::ensure!(copied.success(), "cp /bin/sleep failed: {copied}");
-        let mut child = Command::new(&app).arg("30").spawn()?;
+        // Copy this test binary, not /bin/sleep: multi-call coreutils (uutils,
+        // the default on Ubuntu 26.04) refuse to run under another name or
+        // once their file is unlinked, so a copied sleep exits at once. Copy
+        // in a child process so no writable descriptor for the new executable
+        // exists in the parallel test runner, where another thread's fork
+        // could inherit it and make the spawn fail with ETXTBSY.
+        let copied = Command::new("cp")
+            .arg(std::env::current_exe()?)
+            .arg(&app)
+            .status()?;
+        anyhow::ensure!(copied.success(), "cp of the test binary failed: {copied}");
+        let mut child = Command::new(&app)
+            .args([
+                "--exact",
+                HELPER_TEST,
+                "--ignored",
+                "--test-threads=1",
+                "-q",
+            ])
+            .env(HELPER_ENV, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        // The copy must still be running when /proc is read.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        anyhow::ensure!(
+            child.try_wait()?.is_none(),
+            "the copied app exited before the test read its /proc entry"
+        );
 
         // A package upgrade unlinks the old image while it is still running.
         // The kernel then reports `/proc/<pid>/exe` as "<path> (deleted)".
