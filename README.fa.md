@@ -187,7 +187,6 @@ rm -rf -- ./codex-app
 | Feature ID | کاربرد | مستندات |
 |---|---|---|
 | `agent-workspace` | settings و bridge مربوط به Agent Workspace برای environmentهای پنهان دسکتاپ | [Docs](linux-features/agent-workspace/README.md) |
-| `api-key-model-visibility` | نمایش modelهایی که providerهای compatible با authentication مبتنی بر API key گزارش می‌کنند | [Docs](linux-features/api-key-model-visibility/README.md) |
 | `api-key-service-tier` | UI مربوط به Fast/service-tier برای sessionهای API-key compatible | [Docs](linux-features/api-key-service-tier/README.md) |
 | `appshots` | capture و crop کردن window فعال Linux از composer | [Docs](linux-features/appshots/README.md) |
 | `authored-message-visibility` | visible نگه‌داشتن پیام‌های assistant و user پس از collapse شدن tool activity | [Docs](linux-features/authored-message-visibility/README.md) |
@@ -198,7 +197,7 @@ rm -rf -- ./codex-app
 | `codex-micro` | hotplug و policy مربوط به hidraw برای Work Louder Codex Micro با استفاده از `node-hid` بالادستی | [Docs](linux-features/codex-micro/README.md) |
 | `community-profile-isolation` | جداکردن state مربوط به Codex/Electron نسخه Community و child CLI از ChatGPT رسمی | [Docs](linux-features/community-profile-isolation/README.md) |
 | `computer-use-linux` | UI کنترل دسکتاپ Linux و backend native مبتنی بر MCP | [Docs](linux-features/computer-use-linux/README.md) |
-| `copilot-reasoning-effort` | defaultهای persistent برای reasoning effort در sessionهای Copilot-auth | [Docs](linux-features/copilot-reasoning-effort/README.md) |
+| `copilot-reasoning-effort` | انتخاب سطح استدلالِ پشتیبانی‌شده در مدل برای نوبت بعدی در نشست‌های Copilot-auth | [Docs](linux-features/copilot-reasoning-effort/README.md) |
 | `directory-only-working-tree-watch` | پایش bounded working tree با Watchbound | [Docs](linux-features/directory-only-working-tree-watch/README.md) |
 | `filesystem-root-follow-ups` | اجازه follow-up در taskهای local موجود که root آن‌ها `/` است | [Docs](linux-features/filesystem-root-follow-ups/README.md) |
 | `flatpak-chrome-native-messaging` | bridge کردن extension رسمی Chrome به Google Chrome نسخه Flatpak | [Docs](linux-features/flatpak-chrome-native-messaging/README.md) |
@@ -222,7 +221,6 @@ rm -rf -- ./codex-app
 | `shallow-repository-watches` | جلوگیری از recursive walk روی main thread برای repository previewهای موقت | [Docs](linux-features/shallow-repository-watches/README.md) |
 | `shared-app-server-socket` | اشتراک یک Unix app-server socket شفاف نسبت به protocol | [Docs](linux-features/shared-app-server-socket/README.md) |
 | `thorium-chrome-plugin` | افزودن Thorium به ادغام bundled رسمی Chrome | [Docs](linux-features/thorium-chrome-plugin/README.md) |
-| `tray-usage` | نمایش میزان usage باقی‌مانده در منوی system tray لینوکس | [Docs](linux-features/tray-usage/README.md) |
 | `ui-tweaks` | تغییرات اختیاری ظاهری و تعاملی | [Docs](linux-features/ui-tweaks/README.md) |
 
 backend اختیاری Computer Use، ابزار `guard-accessibility` را برای hold-open صریح GNOME accessibility در foreground فراهم می‌کند. این ابزار هیچ‌وقت خودکار اجرا نمی‌شود؛ [Linux Computer Use](docs/linux-computer-use.md) را ببینید.

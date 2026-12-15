@@ -44,11 +44,11 @@ function applyPatchTwice(patchFn, source) {
 
 // Fixtures below are the current official rspack/SWC shapes.
 function currentGateFixture() {
-  return 'function gate(e){let t,n,c,d=(0,i.c)(10),u=(0,o.Ul)(r.Dc),p=e?.hostId??u,m=(0,s.tn)(p),g=m?.authMethod==="chatgpt"||m?.authMethod==="personalAccessToken"||m?.authMethod==="amazonBedrock",h=m?.authMethod??null;d[0]!==p||d[1]!==h?(t={authMethod:h,hostId:p},d[0]=p,d[1]=h,d[2]=t):t=d[2];let{data:f,isPending:b}=(0,o._U)(l.b9,t),x=!!m?.isLoading||g&&b;d[3]!==f||d[4]!==x||d[5]!==g?(n=g&&!x&&null!=f?(0,a.W6)(f):null,d[3]=f,d[4]=x,d[5]=g,d[6]=n):n=d[6];let v=n;return d[7]!==x||d[8]!==v?(c={serviceTierAccess:v,isLoading:x},d[7]=x,d[8]=v,d[9]=c):c=d[9],c}';
+  return 'function d(e){return"chatgpt"===e||"personalAccessToken"===e||"amazonBedrock"===e}function gate(e){let t,n,c,f,m,g=(0,r.c)(19),p=l.y(o.D),h=e?.hostId??p,v=i.t(h),y=v?.authMethod;g[0]!==y?(t=d(y),g[0]=y,g[1]=t):t=g[1];let _=t,b=v?.authMethod??null;g[2]!==h||g[3]!==b?(n={authMethod:b,hostId:h},g[2]=h,g[3]=b,g[4]=n):n=g[4];let{data:w,isPending:E,isLoadingError:I,error:x,refetch:k}=l._(s.b,n),S=!!v?.isLoading||_&&E;g[5]!==w||g[6]!==S||g[7]!==_?(c=_&&!S&&null!=w?a.W(w):null,g[5]=w,g[6]=S,g[7]=_,g[8]=c):c=g[8];let C=c;return g[9]!==x||g[10]!==S||g[11]!==I||g[12]!==_||g[13]!==k?(f=_&&!S&&I&&u.k(0,x)?k:void 0,g[9]=x,g[10]=S,g[11]=I,g[12]=_,g[13]=k,g[14]=f):f=g[14],g[15]!==S||g[16]!==C||g[17]!==f?(m={serviceTierAccess:C,isLoading:S,retry:f},g[15]=S,g[16]=C,g[17]=f,g[18]=m):m=g[18],m}';
 }
 
 function currentModelFixture() {
-  return 'function i({additionalAvailableModels:e,apiKeyDaybreakSupported:t=!1,authMethod:n,availableModels:a,defaultModel:s,enabledReasoningEfforts:o,hasConfiguredModelCatalog:l,includeUltraReasoningEffort:u,isCustomModelProvider:d=!1,models:c,useHiddenModels:p}){let h=[],f=null,m=c.some(e=>e.supportedReasoningEfforts.some(({reasoningEffort:e})=>"max"===e)),g=u&&c.some(e=>e.supportedReasoningEfforts.some(({reasoningEffort:e})=>"ultra"===e));return c.forEach(i=>{if(function({additionalAvailableModels:e,apiKeyDaybreakSupported:t,authMethod:n,availableModels:r,hasConfiguredModelCatalog:i,isCustomModelProvider:a,model:s,useHiddenModels:o}){let l=s.availableAccessPrograms?.cyber;return("apikey"!==n||!!t||null==l||!(l.length>0)||!!l.includes("standard"))&&(e?.has(s.model)===!0||"codex-auto-review"!==s.model&&(i&&!s.hidden||(o&&!a&&"amazonBedrock"!==n?r.has(s.model)||"apikey"===n&&t&&!s.hidden&&l?.some(e=>"standard"!==e)===!0:!s.hidden)))}({additionalAvailableModels:e,apiKeyDaybreakSupported:t,authMethod:n,availableModels:a,hasConfiguredModelCatalog:l,isCustomModelProvider:d,model:i,useHiddenModels:p})){let e=u?i.supportedReasoningEfforts:i.supportedReasoningEfforts.filter(({reasoningEffort:e})=>"ultra"!==e),t=("copilot"===n?[e.find(e=>"medium"===e.reasoningEffort)??{reasoningEffort:"medium",description:"medium effort"}]:e).filter(({reasoningEffort:e})=>(0,r.eE)(e)&&o.has(e)),a={...i,supportedReasoningEfforts:t};h.push(a),i.isDefault&&(f=a)}}),null==f&&(f=h.find(e=>e.model===s)??null),{models:h,defaultModel:f,hasModelSupportingMaxReasoningEffort:m,hasModelSupportingUltraReasoningEffort:g}}';
+  return 'function i({additionalAvailableModels:e,apiKeyDaybreakSupported:t=!1,authMethod:n,autoModesEnabled:i=!1,enabledReasoningEfforts:a,includeUltraReasoningEffort:s,models:o}){let l=[],u=null,d=o.some(e=>e.supportedReasoningEfforts.some(({reasoningEffort:e})=>"max"===e)),c=s&&o.some(e=>e.supportedReasoningEfforts.some(({reasoningEffort:e})=>"ultra"===e));return o.forEach(o=>{if(function({additionalAvailableModels:e,apiKeyDaybreakSupported:t,authMethod:n,model:r}){let i=r.availableAccessPrograms?.cyber;return("apikey"!==n||!!t||null==i||!(i.length>0)||!!i.includes("standard"))&&(e?.has(r.model)===!0||"codex-auto-review"!==r.model&&!r.hidden)}({additionalAvailableModels:e,apiKeyDaybreakSupported:t,authMethod:n,model:o})){let e=s?o.supportedReasoningEfforts:o.supportedReasoningEfforts.filter(({reasoningEffort:e})=>"ultra"!==e),t=("copilot"===n?[e.find(e=>"medium"===e.reasoningEffort)??{reasoningEffort:"medium",description:"medium effort"}]:e).filter(({reasoningEffort:e})=>(0,r.eE)(e)&&(i&&"auto"===o.model||a.has(e))),d={...o,supportedReasoningEfforts:t};l.push(d),o.isDefault&&(u=d)}}),{models:l,defaultModel:u??l[0]??null,hasModelSupportingMaxReasoningEffort:d,hasModelSupportingUltraReasoningEffort:c}}';
 }
 
 function currentResolverFixture() {
@@ -63,10 +63,11 @@ function gateHarness(source) {
   return Function(`
     let host, requirements, pending = false, calls = 0;
     const memo = [];
-    const i = {c: () => memo}, r = {Dc: "local"}, l = {b9: {}};
-    const o = {Ul: value => value, _U: () => ({data: requirements, isPending: pending})};
-    const s = {tn: () => host};
-    const a = {W6: data => {calls++; return data.access}};
+    const r = {c: () => memo}, o = {D: "local"}, s = {b: {}};
+    const l = {y: value => value, _: () => ({data: requirements, isPending: pending, isLoadingError: false, error: null, refetch() {}})};
+    const i = {t: () => host};
+    const a = {W: data => {calls++; return data.access}};
+    const u = {k: () => false};
     ${source}
     return {gate, setHost: value => host = value, setRequirements: value => requirements = value,
       setPending: value => pending = value, calls: () => calls};
@@ -178,15 +179,23 @@ test("every patch warns and stays byte-identical when its contract disappears", 
 
 test("current service-tier access allows API-key Fast without enabling Ultrafast", () => {
   const patched = applyPatchTwice(applyApiKeyServiceTierGatePatch, currentGateFixture());
-  assert.match(patched, /\(0,a\.W6\)\(f\):"apikey"===h&&!x\?\{fast:!0,ultrafast:!1\}:null,/);
-  assert.match(patched, /d\[5\]!==h\?/);
-  assert.match(patched, /,d\[5\]=h,/);
+  assert.match(patched, /a\.W\(w\):"apikey"===b&&!S\?\{fast:!0,ultrafast:!1\}:null,/);
+  assert.match(patched, /g\[7\]!==b\?/);
+  assert.match(patched, /,g\[7\]=b,/);
   const driver = gateHarness(patched);
   driver.setHost({ authMethod: "apikey", isLoading: false });
   assert.deepEqual(driver.gate().serviceTierAccess, { fast: true, ultrafast: false });
   assert.equal(driver.calls(), 0);
   driver.setHost({ authMethod: "apikey", isLoading: true });
-  assert.deepEqual(driver.gate(), { serviceTierAccess: null, isLoading: true });
+  assert.deepEqual(driver.gate(), { serviceTierAccess: null, isLoading: true, retry: undefined });
+});
+
+test("service-tier gate accepts indirect module-member calls", () => {
+  const indirect = currentGateFixture().replace("i.t(h)", "(0,i.t)(h)").replace("a.W(w)", "(0,a.W)(w)");
+  assert.notEqual(indirect, currentGateFixture());
+  const driver = gateHarness(applyPatchTwice(applyApiKeyServiceTierGatePatch, indirect));
+  driver.setHost({ authMethod: "apikey", isLoading: false });
+  assert.deepEqual(driver.gate().serviceTierAccess, { fast: true, ultrafast: false });
 });
 
 test("current gate preserves account requirements and pending state", () => {
@@ -197,10 +206,10 @@ test("current gate preserves account requirements and pending state", () => {
     driver.setRequirements({ access });
     assert.equal(driver.gate().serviceTierAccess, access);
     driver.setPending(true);
-    assert.deepEqual(driver.gate(), { serviceTierAccess: null, isLoading: true });
+    assert.deepEqual(driver.gate(), { serviceTierAccess: null, isLoading: true, retry: undefined });
     driver.setPending(false);
     driver.setRequirements(null);
-    assert.deepEqual(driver.gate(), { serviceTierAccess: null, isLoading: false });
+    assert.deepEqual(driver.gate(), { serviceTierAccess: null, isLoading: false, retry: undefined });
   }
   assert.equal(driver.calls(), 3);
 });
@@ -220,9 +229,10 @@ test("memoized current gate recomputes access when API-key authentication change
 test("service-tier gate rejects ambiguous, partial and drifted access contracts", () => {
   const source = currentGateFixture();
   const patched = applyApiKeyServiceTierGatePatch(source);
-  const partial = patched.replace(",d[5]=h,", ",d[5]=g,");
-  const drifted = source.replace("(0,a.W6)(f)", "(0,a.W6)(f,other)");
-  for (const candidate of [source + source, patched + source, partial, drifted]) {
+  const partial = patched.replace(",g[7]=b,", ",g[7]=_,");
+  const drifted = source.replace("a.W(w)", "a.W(w,other)");
+  const inlinePredicate = source.replace("t=d(y)", "t=\"chatgpt\"===y");
+  for (const candidate of [source + source, patched + source, partial, drifted, inlinePredicate]) {
     const warnings = captureWarnings(() => {
       assert.equal(applyApiKeyServiceTierGatePatch(candidate), candidate);
     });
@@ -234,20 +244,26 @@ test("model list entries are marked only when loaded for API-key hosts", () => {
   const patched = applyPatchTwice(applyApiKeyModelMarkerPatch, currentModelFixture());
   assert.match(
     patched,
-    /a=\{\.\.\.i,supportedReasoningEfforts:t,codexLinuxApiKeyServiceTierModel:"apikey"===n\}/,
+    /d=\{\.\.\.o,supportedReasoningEfforts:t,codexLinuxApiKeyServiceTierModel:"apikey"===n\}/,
   );
   const catalog = Function("r", `${patched};return i;`)({ eE: () => true });
-  const run = (authMethod) => catalog({
+  const run = (authMethod, apiKeyDaybreakSupported = false) => catalog({
     authMethod,
-    availableModels: new Set(["gpt-5"]),
-    defaultModel: "gpt-5",
+    apiKeyDaybreakSupported,
     enabledReasoningEfforts: new Set(["medium"]),
     includeUltraReasoningEffort: false,
-    models: [{ model: "gpt-5", hidden: false, isDefault: true, supportedReasoningEfforts: [] }],
-    useHiddenModels: false,
+    models: [
+      { model: "gpt-5", hidden: false, isDefault: true, supportedReasoningEfforts: [] },
+      { model: "hidden", hidden: true, supportedReasoningEfforts: [] },
+      { model: "codex-auto-review", supportedReasoningEfforts: [] },
+      { model: "restricted", availableAccessPrograms: { cyber: ["enterprise"] }, supportedReasoningEfforts: [] },
+      { model: "ordinary", availableAccessPrograms: { cyber: ["standard"] }, supportedReasoningEfforts: [] },
+    ],
   });
   assert.equal(run("apikey").models[0].codexLinuxApiKeyServiceTierModel, true);
   assert.equal(run("chatgpt").models[0].codexLinuxApiKeyServiceTierModel, false);
+  assert.deepEqual(run("apikey").models.map(({ model }) => model), ["gpt-5", "ordinary"]);
+  assert.deepEqual(run("apikey", true).models.map(({ model }) => model), ["gpt-5", "restricted", "ordinary"]);
 });
 
 test("model list marker rejects the superseded pre-Daybreak signature byte-identically", () => {
@@ -322,7 +338,7 @@ test("rspack chunks patch every gate copy and report a drifted owner separately"
       assert.equal(entries["api-key-service-tier-resolver"]?.status, "skipped-optional");
       assert.ok(warnings.some((warning) => warning.includes("Could not find service tier resolver")));
       for (const name of ["11.aaaa.js", "12.bbbb.js"]) {
-        assert.match(fs.readFileSync(path.join(asyncDir, name), "utf8"), /"apikey"===h&&!x\?/);
+        assert.match(fs.readFileSync(path.join(asyncDir, name), "utf8"), /"apikey"===b&&!S\?/);
       }
       assert.equal(fs.readFileSync(path.join(asyncDir, "14.dddd.js"), "utf8"), chunks["14.dddd.js"]);
     });

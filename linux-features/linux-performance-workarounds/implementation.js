@@ -14,7 +14,7 @@ const CSS_HASH = "[A-Za-z0-9_-]+";
 const SIDEBAR_STYLE =
   '{animationName:"none",animationTimeline:"auto","--bottom-fade":"calc(var(--spacing) * 10)"}';
 
-const SIDEBAR_ASSET_NEEDLES = [".sidebarScroll,className:", "revealCanceledByScroll", "[contain:layout_paint]"];
+const SIDEBAR_ASSET_NEEDLES = [".sidebarScroll,className:", "skipRepeatReveal", "[contain:layout_paint]"];
 const TAB_ASSET_NEEDLES = [".render({disabled:", "animateLayout:", "animatePosition:"];
 const MARKDOWN_STYLESHEET_NEEDLES = ["[data-markdown-animated]", ".FadeListDecoration-", ".ImageEnter-"];
 const WEBVIEW_STYLESHEET_DIRECTORIES = ["", "async"];
@@ -27,15 +27,24 @@ const MARKDOWN_WARNING =
 
 function markdownRules(source) {
   const root = (group) => `\\.MarkdownRoot-${group}\\[data-markdown-animated\\]`;
-  const fadeTargets =
-    `:is\\(\\.FadeIn-${CSS_HASH},\\.HorizontalRule-${CSS_HASH},\\.ListItem-${CSS_HASH},\\.TableRow-${CSS_HASH},\\.Blockquote-${CSS_HASH}\\)`;
+  // Inline blocks always fade; list items, table rows and blockquotes fade
+  // only outside adaptive streaming roots.
+  // The current stylesheet minifier expands each selector instead of
+  // grouping the descendants with `:is(...)`.
+  const adaptive = `${root("\\2")}:where\\(:not\\(\\.AdaptiveStreaming-(${CSS_HASH})\\)\\)`;
+  const fadeSelector =
+    `${root(`(${CSS_HASH})`)} \\.FadeIn-${CSS_HASH},` +
+    `${root("\\2")} \\.HorizontalRule-${CSS_HASH},` +
+    `${adaptive} \\.ListItem-${CSS_HASH},` +
+    `${root("\\2")}:where\\(:not\\(\\.AdaptiveStreaming-\\3\\)\\) \\.TableRow-${CSS_HASH},` +
+    `${root("\\2")}:where\\(:not\\(\\.AdaptiveStreaming-\\3\\)\\) \\.Blockquote-${CSS_HASH}`;
   const unpatched = new RegExp(
-    `(${root(`(${CSS_HASH})`)} ${fadeTargets})\\{opacity:1;animation:([^{};]+) both;animation-delay:var\\(--fade-delay,0s\\)\\}` +
+    `(${fadeSelector})\\{opacity:1;animation:([^{};]+) both;animation-delay:var\\(--fade-delay,0s\\)\\}` +
       `(${root("\\2")} \\.FadeListDecoration-${CSS_HASH}::marker)\\{animation:[^{};]+ forwards;animation-delay:var\\(--fade-delay,0s\\)\\}`,
     "gu",
   );
   const patched = new RegExp(
-    `(${root(`(${CSS_HASH})`)} ${fadeTargets})\\{opacity:1;animation:none\\}` +
+    `(${fadeSelector})\\{opacity:1;animation:none\\}` +
       `(${root("\\2")} \\.FadeListDecoration-${CSS_HASH}::marker)\\{animation:none\\}`,
     "gu",
   );
@@ -50,7 +59,7 @@ function markdownRules(source) {
       start: match.index,
       end: match.index + match[0].length + image[0].length,
       patched: false,
-      replacement: `${match[1]}{opacity:1;animation:none}${match[4]}{animation:none}${image[1]}${image[2]}`,
+      replacement: `${match[1]}{opacity:1;animation:none}${match[5]}{animation:none}${image[1]}${image[2]}`,
     });
   }
   for (const match of source.matchAll(patched)) {
@@ -121,23 +130,17 @@ function applyLinuxMarkdownAnimationStylesheetPatch(extractedDir) {
 }
 
 function layoutAnimationFlags(source) {
-  const currentPattern = new RegExp(
-    `(?<tab>${JS_IDENT})\\.render\\(\\{disabled:\\k<tab>\\.disabled,isActive:${JS_IDENT},` +
-      `isClosable:\\k<tab>\\.isClosable,isPresented:[^,]+,isRenaming:[^,]+,` +
-      `animateLayout:(?<expression>${JS_IDENT}),animateExit:[^,]+,animatePosition:[^,]+,animateWidth:`,
+  // Anchor the flag to the tab strip's render call and use the exact property offset.
+  const pattern = new RegExp(
+    `(?<prefix>(?<tab>${JS_IDENT})\\.render\\(\\{disabled:\\k<tab>\\.disabled,isActive:${JS_IDENT},` +
+      `isClosable:\\k<tab>\\.isClosable,isRenaming:${JS_IDENT}===\\k<tab>\\.id,animateLayout:)` +
+      `(?<expression>${JS_IDENT}|!1),animateExit:[^,]+,animatePosition:[^,]+,animateWidth:${JS_IDENT},layoutTransition:`,
     "gu",
   );
-  const patchedPattern = new RegExp(
-    `(?<tab>${JS_IDENT})\\.render\\(\\{disabled:\\k<tab>\\.disabled,isActive:${JS_IDENT},` +
-      `isClosable:\\k<tab>\\.isClosable,isPresented:[^,]+,isRenaming:[^,]+,` +
-      `animateLayout:(?<expression>!1),animateExit:[^,]+,animatePosition:[^,]+,animateWidth:`,
-    "gu",
-  );
-  return [...source.matchAll(currentPattern), ...source.matchAll(patchedPattern)].map((match) => ({
-    start: match.index + match[0].indexOf(match.groups.expression),
-    end: match.index + match[0].indexOf(match.groups.expression) + match.groups.expression.length,
-    patched: match.groups.expression === "!1",
-  }));
+  return [...source.matchAll(pattern)].map((match) => {
+    const start = match.index + match.groups.prefix.length;
+    return { start, end: start + match.groups.expression.length, patched: match.groups.expression === "!1" };
+  });
 }
 
 function matchesLinuxAppShellTabLayoutPerformanceContract(source) {
@@ -168,15 +171,15 @@ function sidebarContainers(source) {
     if (props?.index == null) continue;
     const className = tail.slice(0, props.index + 1);
     if (!className.includes("contain-pane-overscroll") || !className.includes("[contain:layout_paint]") ||
-        !className.includes(".threadScroller") || !className.includes(".headerFadeMask") ||
-        !className.includes(".withoutFooterFade")) continue;
+        !className.includes(".threadScroller") || !className.includes(".footerFadeMask") ||
+        !className.includes(".headerFadeMask") || !className.includes(".withoutFooterFade")) continue;
     const open = anchor.index + props.index + props[0].lastIndexOf("{");
     const close = findMatchingBrace(source, open);
     if (close === -1) continue;
     const handler = source.slice(open, close + 1);
     if (!/if\([A-Za-z_$][\w$]*\.current!==[A-Za-z_$][\w$]*\.currentTarget\)return;/u.test(handler) ||
         !/let\{scrollTop:[A-Za-z_$][\w$]*\}=[A-Za-z_$][\w$]*\.currentTarget;/u.test(handler) ||
-        !/\.revealCanceledByScroll=!0/u.test(handler)) continue;
+        !/\.skipRepeatReveal=!0/u.test(handler)) continue;
     const style = props[1] ?? null;
     containers.push({ classNameEnd: anchor.index + props.index + 1, style, styleComplete: style == null || style === SIDEBAR_STYLE });
   }

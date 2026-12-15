@@ -11,7 +11,9 @@ const translations = require("./translations.json");
 
 const ID = "[A-Za-z_$][\\w$]*";
 const MEMBER = `${ID}(?:\\.${ID})*`;
-const CALLEE = `(?:\\(0,${ID}\\.${ID}\\)|${ID})`;
+// Hooks are called directly (`h`), through a direct member call (`ns.h`), or
+// through the indirect form (`(0,ns.h)`), depending on the bundler output.
+const CALLEE = `(?:\\(0,${ID}\\.${ID}\\)|${ID}\\.${ID}|${ID})`;
 const UI = "codexLinuxReasoningVisibilitySetting";
 const MESSAGE_IDS = ["label", "description", "saveError"].map((suffix) => `settings.general.reasoningVisibility.${suffix}`);
 const SETTINGS_NEEDLES = ["settings.general.macMenuBar.description", ".macMenuBarEnabled"];
@@ -92,9 +94,9 @@ function settingComponent({ row, toggle, react, platformHook, jsx, intlHook }) {
 
 // Locale catalogs are lazily loaded JSON modules. The loader map names each
 // locale with its chunk id and module key:
-// `"../locales/pl-PL.json":function(){return r.e(507233).then(r.t.bind(r,"AbCd",19))}`.
+// `"../locales/pl-PL.json":function(){return r.e(507233).then(()=>r("AbCd"))}`.
 function localeCatalogs(loaderSource) {
-  const entries = [...loaderSource.matchAll(new RegExp(`"\\.\\./locales/([\\w-]+)\\.json":function\\(\\)\\{return (${ID})\\.e\\((\\d+)\\)\\.then\\(\\2\\.(?:t\\.)?bind\\(\\2,"([^"]+)"(?:,\\d+)?\\)\\)\\}`, "g"))];
+  const entries = [...loaderSource.matchAll(new RegExp(`"\\.\\./locales/([\\w-]+)\\.json":function\\(\\)\\{return (${ID})\\.e\\((\\d+)\\)\\.then\\(\\(\\)=>\\2\\("([^"]+)"\\)\\)\\}`, "g"))];
   return entries.map(([, locale, , chunkId, moduleKey]) => ({ locale, chunkId, moduleKey }));
 }
 

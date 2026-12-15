@@ -125,7 +125,7 @@ const LOCAL_FILE_WATCH_METHOD =
 // literal-first comparisons, and rspack interop getters such as `c1().join`.
 const CURRENT_LOCAL_HOST_CLASS = new RegExp(
   `(?:class (?<localHostClass>${IDENTIFIER_PATTERN})|(?<localHostExport>${IDENTIFIER_PATTERN}):class)\\{` +
-    `runsInsideWsl;processOwner;workspaceRoot=new (?:${IDENTIFIER_PATTERN}\\.)?${IDENTIFIER_PATTERN}\\(this\\);` +
+    `runsInsideWsl;processOwner;stopSpawning;workspaceRoot=new (?:${IDENTIFIER_PATTERN}\\.)?${IDENTIFIER_PATTERN}\\(this\\);` +
     'hostConfig=\\{id:"local",display_name:"Local",kind:"local"\\};' +
     'id="local";isLocal=!0;',
   "gu",
@@ -133,7 +133,7 @@ const CURRENT_LOCAL_HOST_CLASS = new RegExp(
 const PARCEL_WORKING_TREE_WATCH =
   /startWorkingTreeWatch:\((?<remote>[A-Za-z_$][\w$]*),(?<options>[A-Za-z_$][\w$]*),(?<ignored>[A-Za-z_$][\w$]*)\)=>\{if\(!\k<remote>\.isLocal\)return \k<remote>\.startFileWatch\(\k<options>\);if\("linux"===process\.platform\)return [A-Za-z_$][\w$]*\(\k<options>,\{ignoredPaths:\[[A-Za-z_$][\w$]*\(\)\.join\(\k<options>\.path,"\.git"\),\.\.\.\k<ignored>\]\}\);if\(0===\k<ignored>\.length\)return (?<host>[A-Za-z_$][\w$]*)\.startFileWatch\(\k<options>\)/gu;
 // rspack loads the `@parcel/watcher` external lazily through the module's
-// require function, e.g. `r.t.bind(r,93861,23)`; the numeric id is correlated
+// require function, e.g. `()=>r.t(93861,23)`; the numeric id is correlated
 // with the external module that requires `@parcel/watcher` in the same bundle.
 const CURRENT_PARCEL_HELPER = new RegExp(
   "async function " +
@@ -141,7 +141,7 @@ const CURRENT_PARCEL_HELPER = new RegExp(
     `(?<helperOptions>${IDENTIFIER_PATTERN}),` +
     `(?<helperSettings>${IDENTIFIER_PATTERN})\\)\\{return new ` +
     `(?<parcelWatcher>${IDENTIFIER_PATTERN})\\(await Promise\\.resolve\\(\\)\\.then\\(` +
-    `(?<moduleRequire>${IDENTIFIER_PATTERN})\\.t\\.bind\\(\\k<moduleRequire>,` +
+    `\\(\\)=>(?<moduleRequire>${IDENTIFIER_PATTERN})\\.t\\(` +
     "(?<parcelModuleId>\\d+),\\d+\\)\\)," +
     `\\k<helperOptions>,\\k<helperSettings>\\)\\.start\\(\\)\\}`,
   "gu",
@@ -153,19 +153,27 @@ const CURRENT_PARCEL_EXTERNAL = new RegExp(
 );
 const CURRENT_GIT_ROUTE_PREFIX_PATTERN =
   'case"git":\\{let ' +
-  `(?<ignoreSource>${IDENTIFIER_PATTERN})=(?:${IDENTIFIER_PATTERN}|\\(0,${IDENTIFIER_PATTERN}\\.${IDENTIFIER_PATTERN}\\))\\(\\),` +
+  `(?<ignoreSource>${IDENTIFIER_PATTERN})=${IDENTIFIER_PATTERN}\\.${IDENTIFIER_PATTERN}\\(\\),` +
+  // The current package aborts and awaits local Git spawns on shutdown: the
+  // local host receives an AbortController signal and tracks its processes.
+  `(?<spawnAbort>${IDENTIFIER_PATTERN})=new AbortController,(?<spawnSet>${IDENTIFIER_PATTERN})=new Set,` +
   `(?<localHost>${IDENTIFIER_PATTERN})=new ` +
-  `(?:(?<localHostNamespace>${IDENTIFIER_PATTERN})\\.)?(?<localHostClass>${IDENTIFIER_PATTERN})\\(\\k<ignoreSource>,[\\s\\S]{0,600}?\\);` +
+  `(?:(?<localHostNamespace>${IDENTIFIER_PATTERN})\\.)?(?<localHostClass>${IDENTIFIER_PATTERN})\\(\\k<ignoreSource>,[\\s\\S]{0,600}?,\\k<spawnAbort>\\.signal\\);` +
+  // On macOS the current package forwards worktree-root readiness to the main
+  // connection before returning the Git host table.
+  `return"darwin"===process\\.platform&&null!=(?<mainConnection>${IDENTIFIER_PATTERN})&&` +
+  "\\(\\k<localHost>\\.onWorktreeRootReady=async\\(\\)=>\\{try\\{" +
+  "await \\k<mainConnection>\\.onWorktreeRootReady\\(\\k<localHost>\\.id\\)\\}catch\\{\\}\\}\\)," +
   // The current package exposes the ignore sources lazily and opts the repo
   // watcher into ignored-directory pruning; the Git ignore environment reader
   // is inlined by the current minifier.
-  "return\\{git:\\{getWatchIgnoreSources:\\k<ignoreSource>\\?void 0:\\(\\)=>\\(\\{" +
+  "\\{stopGitSpawnsAndWait:async\\(\\)=>\\{\\k<spawnAbort>\\.abort\\(\\),await Promise\\.all\\(\\k<spawnSet>\\)\\}," +
+  "git:\\{getWatchIgnoreSources:\\k<ignoreSource>\\?void 0:\\(\\)=>\\(\\{" +
   `getEnvironment:async\\(\\)=>[\\s\\S]{1,2000}?,getWatchTargets:(?:${IDENTIFIER_PATTERN}\\.)?${IDENTIFIER_PATTERN},` +
   'pruneIgnoredDirectories:"darwin"===process\\.platform\\?"observed":"all"\\}\\),' +
   `createExecutionHost:(?<executionConfig>${IDENTIFIER_PATTERN})=>\\{` +
-  `if\\(\\k<executionConfig>\\.id===\\k<localHost>\\.id&&!(?:${IDENTIFIER_PATTERN}|\\(0,${IDENTIFIER_PATTERN}\\.${IDENTIFIER_PATTERN}\\))\\(\\k<executionConfig>\\)\\)` +
-  "return \\k<localHost>;if\\(null==" +
-  `(?<mainConnection>${IDENTIFIER_PATTERN})\\)throw Error\\(` +
+  `if\\(\\k<executionConfig>\\.id===\\k<localHost>\\.id&&!${IDENTIFIER_PATTERN}\\.${IDENTIFIER_PATTERN}\\(\\k<executionConfig>\\)\\)` +
+  "return \\k<localHost>;if\\(null==\\k<mainConnection>\\)throw Error\\(" +
   '"Git hosts require a main RPC connection"' +
   "\\);return new " +
   `${IDENTIFIER_PATTERN}\\(\\k<mainConnection>,\\k<executionConfig>\\)\\},` +

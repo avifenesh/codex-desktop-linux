@@ -55,11 +55,10 @@ autostart command if they would otherwise affect manual launches.
 Detection follows [systemd's XDG autostart service naming](https://github.com/systemd/systemd/blob/main/src/xdg-autostart-generator/xdg-autostart-service.c)
 and [GNOME's session launch marker](https://wiki.gnome.org/Projects%282f%29SessionManagement%282f%29GnomeSession.html).
 
-The current upstream background-window creation and progress-window guards
-keep hidden startup from showing a delayed startup dialog. Upstream restores
-saved maximization when the window is revealed, so it cannot make the initial
-hidden window visible. Tray Open and second-instance activation
-also work while upstream host initialization is still pending.
+Upstream creates the first window hidden behind its startup screen. The
+feature only skips that window's first reveal and keeps upstream's
+primary-window visibility gate closed until an interactive launch or app
+activation clears the hidden-start decision.
 The renderer's delayed app/onboarding window-mode requests are deferred until
 the hidden window is revealed. Only the latest mode is applied, including its
 geometry, maximization, and fullscreen state. This prevents the authenticated
@@ -69,8 +68,8 @@ The feature waits at most three seconds for upstream tray setup. If the tray
 fails, times out, or is not ready, the window opens normally. A shell that
 supports upstream's system tray is required; an Electron tray-ready signal
 does not guarantee that a particular shell displays its icon.
-Startup logs tagged `[start-minimized-to-tray]` report the preference, launch
-decision, and tray readiness without logging arguments or profile contents.
+Startup logs tagged `[start-minimized-to-tray]` report tray readiness without
+logging arguments or profile contents.
 
 ## Compatibility and removal
 
@@ -79,13 +78,15 @@ using the same JavaScript patch for X11 and Wayland. Desktop-shell behavior
 still needs session-specific runtime verification. The preferences are saved
 in the active app profile's global state under
 `codex-linux-start-minimized-to-tray` and
-`codex-linux-start-minimized-to-tray-only-on-boot`. The official main process
-no longer serves generic `vscode://codex/` webview requests, so the feature
-answers one owned request URL in the upstream view-message handler, before its
-fetch forwarding, and accepts only these two keys. The settings rows are
-declared inside the rspack module that owns the native General menu-bar row,
-reuse its row, switch, locale and platform bindings, and send their requests
-through the upstream view-message bridge. The row labels and descriptions are
+`codex-linux-start-minimized-to-tray-only-on-boot`. Webview HTTP requests
+now go through the official per-window HTTP fetch service, which serves only
+network and dictation requests, so the feature owns one private view message
+(`codex-linux-start-minimized-to-tray-request`): a marked case at the head of
+the upstream view-message handler's message switch answers it with an inline
+`codex-linux-start-minimized-to-tray-response` message and accepts only these
+two keys. The settings rows are declared inside the rspack module that owns
+the native General menu-bar row, reuse its row, switch, locale and platform
+bindings, and send their requests through the upstream view-message bridge. The row labels and descriptions are
 added to every locale catalog named by the webview's locale loader.
 They are shared with other launches using that profile;
 `community-profile-isolation` gives the Community app a separate profile.

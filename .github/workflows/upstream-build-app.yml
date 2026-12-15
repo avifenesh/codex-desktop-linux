@@ -61,7 +61,7 @@ jobs:
       fail-fast: false
       matrix:
         architecture: [amd64, arm64]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -214,6 +214,28 @@ jobs:
             --profile upstream-build
           test -x "$CODEX_INSTALL_DIR/ChatGPT"
           test -x "$CODEX_INSTALL_DIR/resources/codex"
+      - name: Test Linux features against the verified bundled Codex CLI
+        env:
+          CODEX_INSTALLED_CLI: ${{ github.workspace }}/codex-app-${{ matrix.architecture }}/resources/codex
+        run: |
+          set -euo pipefail
+          test -x "$CODEX_INSTALLED_CLI"
+          "$CODEX_INSTALLED_CLI" --version
+          report="$RUNNER_TEMP/bundled-cli-tests-${{ matrix.architecture }}.tap"
+          CODEX_ACCOUNT_SWITCHER_CLI="$CODEX_INSTALLED_CLI" \
+          CODEX_CLI_PATH="$CODEX_INSTALLED_CLI" \
+            node --test --test-reporter=tap \
+              linux-features/account-switcher/test.js \
+              linux-features/shared-app-server-socket/test.js | tee "$report"
+          # Both CLI compatibility tests skip silently without the CLI; require real passes.
+          for name in \
+            "latest bundled CLI decodes the isolated OAuth file and supports the idle-check protocol" \
+            "stock Codex authority starts through the injected transport and supports verified attachment"; do
+            if ! grep -Fxq -- "$name" <(sed -nE 's/^ok [0-9]+ - (.*)$/\1/p' "$report"); then
+              echo "bundled Codex CLI test did not pass unskipped: $name" >&2
+              exit 1
+            fi
+          done
       - name: Test required core patches against the signed bundle
         run: |
           set -euo pipefail
@@ -245,7 +267,7 @@ jobs:
             if (result.status !== 0) process.exit(result.status ?? 1);
           }
           NODE
-      - name: Test profile isolation, Computer Use and account menu against the signed bundle
+      - name: Test profile isolation, Computer Use, account menu and Global Dictation against the signed bundle
         run: |
           set -euo pipefail
           extracted_asar="$(mktemp -d)"
@@ -263,7 +285,27 @@ jobs:
               linux-features/computer-use-linux/resume.test.js \
               linux-features/computer-use-linux/current-signed.test.js \
               linux-features/computer-use-linux/native-applications.test.js \
-              linux-features/account-switcher/test.js
+              linux-features/account-switcher/test.js \
+              linux-features/global-dictation/test.js
+      - name: Build Global Dictation alone from the signed package
+        run: |
+          set -euo pipefail
+          build_dir="$(mktemp -d "$RUNNER_TEMP/global-dictation.XXXXXX")"
+          trap 'rm -rf "$build_dir"' EXIT
+          export TMPDIR="$RUNNER_TEMP"
+          export CODEX_LINUX_FEATURES_CONFIG="$build_dir/features.json"
+          export CODEX_INSTALL_DIR="$build_dir/app"
+          printf '%s\n' '{"enabled":["global-dictation"]}' > "$CODEX_LINUX_FEATURES_CONFIG"
+          cargo build --locked --release --manifest-path global-dictation-linux/Cargo.toml \
+            --target-dir "$build_dir/target"
+          export CODEX_GLOBAL_DICTATION_LINUX_SOURCE="$build_dir/target/release/codex-global-dictation-linux"
+          ./install.sh "${{ steps.upstream.outputs.package }}"
+          test -x "$CODEX_INSTALL_DIR/.codex-linux/launcher.d/global-dictation-global-dictation-hyprland.sh"
+          node scripts/ci/validate-patch-report.js "$CODEX_INSTALL_DIR/.codex-linux/patch-report.json" \
+            --require-enabled-feature global-dictation \
+            --require-applied feature:global-dictation:linux-global-dictation-main-process \
+            --require-applied feature:global-dictation:linux-global-dictation-hyprland-overlay \
+            --require-applied feature:global-dictation:linux-global-dictation-settings
       - name: Require signed renderer dependency regression
         env:
           EXPECTED_SIGNED_VERSION: ${{ inputs.version }}

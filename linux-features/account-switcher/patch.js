@@ -3,6 +3,8 @@
 const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
 const { createAccountSwitcher } = require("./runtime.js");
 const IDENT = "[A-Za-z_$][\\w$]*";
+// Module-member calls appear either as `(0,m.Xy)(...)` or directly as `m.X(...)`.
+const MEMBER_CALLEE = `(?:\\(0,${IDENT}\\.${IDENT}\\)|${IDENT}\\.${IDENT})`;
 const MAIN_MARKER = "codexLinuxAccountSwitcherMain";
 const UI_MARKER = "codexLinuxAccountSwitcherUi";
 
@@ -11,32 +13,40 @@ function unique(source, pattern) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+// Since 26.1209 webview app-server requests no longer travel as "mcp-request"
+// view messages: each window owns an app-server service whose
+// `async request(e)` forwards `{hostId,request}` to the connection registry
+// and answers with an "mcp-response" envelope built by a module helper.
 function applyMain(source) {
   if (source.includes(MAIN_MARKER)) return source;
-  const bridge = unique(source, new RegExp(
-    `(case"mcp-request":\\{)${IDENT}\\(\\)\\.debug\\("app_server\\.bridge_received",\\{safe:\\{messageType:"mcp-request",requestId:String\\((${IDENT})\\.request\\.id\\),method:\\2\\.request\\.method,originWebcontentsId:(${IDENT})\\.id,originHostId:\\2\\.hostId`, "g"));
+  const service = unique(source, new RegExp(
+    `async request\\((${IDENT})\\)\\{let\\{hostId:(${IDENT}),request:${IDENT}[^{}]*\\}=\\1,[^;]{0,200};` +
+      `if\\("response"===(${IDENT})\\.type\\)return (${IDENT})\\(\\1,\\3\\.response\\);` +
+      `let ${IDENT}=\\(\\)=>this\\.connections\\.getConnection\\(\\2\\)\\.handleClientRequest\\(this\\.window,`, "g"));
   const config = unique(source, new RegExp(
-    `\\[\\.\\.\\.\\(0,${IDENT}\\.${IDENT}\\)\\((${IDENT})\\.globalState,\\1\\.hostConfig\\),` +
+    `\\[\\.\\.\\.${MEMBER_CALLEE}\\((${IDENT})\\.globalState,\\1\\.hostConfig\\),` +
       `\\.\\.\\.await \\1\\.secretAuthStorageConfigOverrides,\\.\\.\\.await ` +
       `(?:${IDENT}\\(\\1\\)|async function\\(\\1\\)\\{(?=[\\s\\S]{0,1200}?plugins\\.codex-app-tools@openai-bundled\\.mcp_servers\\.codex_app\\.enabled=)[\\s\\S]{1,1200}?\\}\\(\\1\\))\\]`, "g"));
-  if (!bridge || !config || !source.includes("sendAppServerResponseToView") || !source.includes("getAllHostIds")) {
+  if (!service || !config || !source.includes("getAllHostIds")) {
     console.warn("WARN: Account switcher main-process contract drifted - skipping patch");
     return source;
   }
-  const [, prefix, request, view] = bridge;
+  const [, message, , , respond] = service;
+  const prefix = `async request(${message}){`;
+  // The switcher is shared by every window: it lives on the connection registry.
   const injected = `${prefix}/*${MAIN_MARKER}*/` +
-    `if(${request}.request.method===\`community/accountSwitcher\`||this.codexLinuxAccountSwitcher?.isBusy()){` +
-    `let response;try{if(${request}.request.method!==\`community/accountSwitcher\`)throw Error(\`Account change in progress; retry shortly.\`);` +
-    `let client=this.getAppServerConnection(${request}.hostId);if(client.hostConfig.kind!==\`local\`)throw Error(\`Account switching is only available on this computer.\`);` +
-    `this.codexLinuxAccountSwitcher??=(${createAccountSwitcher.toString()})({` +
+    `if(${message}?.request?.method===\`community/accountSwitcher\`||this.connections.codexLinuxAccountSwitcher?.isBusy()){` +
+    `let response;try{if(${message}.request.method!==\`community/accountSwitcher\`)throw Error(\`Account change in progress; retry shortly.\`);` +
+    `let client=this.connections.getConnection(${message}.hostId);if(client.hostConfig.kind!==\`local\`)throw Error(\`Account switching is only available on this computer.\`);` +
+    `this.connections.codexLinuxAccountSwitcher??=(${createAccountSwitcher.toString()})({` +
     `electron:require(\`electron\`),home:await client.codexHome(),` +
-    `clients:()=>this.appServerConnectionRegistry.getAllHostIds().map(id=>this.getAppServerConnection(id))});` +
-    `await this.codexLinuxAccountSwitcher.open(client,require(\`electron\`).BrowserWindow.fromWebContents(${view}),${request}.request.params?.locale);response={id:${request}.request.id,result:{}}` +
-    `}catch{response={id:${request}.request.id,error:{code:-32000,message:\`Account switching is unavailable.\`}}}` +
-    `this.sendAppServerResponseToView(${view},${request}.hostId,${request}.request.method,response,${request}.request.trace,${request}.priority);break}`;
+    `clients:()=>this.connections.getAllHostIds().map(id=>this.connections.getConnection(id))});` +
+    `await this.connections.codexLinuxAccountSwitcher.open(client,this.window.browserWindow??require(\`electron\`).BrowserWindow.fromWebContents(this.window.webContents),${message}.request.params?.locale);response={id:${message}.request.id,result:{}}` +
+    `}catch{response={id:${message}.request.id,error:{code:-32000,message:\`Account switching is unavailable.\`}}}` +
+    `return ${respond}(${message},response)}`;
   // Work backwards to keep indices stable. Both changes are one fail-closed contract.
   const edits = [
-    { index: bridge.index, old: prefix, replacement: injected },
+    { index: service.index, old: prefix, replacement: injected },
     { index: config.index, old: config[0], replacement: config[0].slice(0, -1) + `,...(${config[1]}.hostConfig.id===\`local\`?[\`cli_auth_credentials_store="file"\`,\`features.secret_auth_storage=false\`]:[])]` },
   ].sort((a, b) => b.index - a.index);
   for (const edit of edits) source = source.slice(0, edit.index) + edit.replacement + source.slice(edit.index + edit.old.length);
@@ -92,41 +102,34 @@ function namedFunctionAt(source, index) {
 
 function applyUi(source) {
   if (source.includes(UI_MARKER)) return source;
-  const dispatch = unique(source, new RegExp(`(${IDENT})\\.(${IDENT})\\.dispatchMessage\\("avatar-overlay-open",\\{\\}\\)`, "g"));
+  // Since 26.1209 the webview reaches the desktop host through typed app
+  // services; the pet toggle names the module that exports them.
+  const services = unique(source, new RegExp(`(${IDENT})\\.appServices\\?\\.avatarOverlay\\?\\.toggle\\(\\{open:!${IDENT}\\}\\)`, "g"));
   const jsx = unique(source, new RegExp(
-    `\\(0,(${IDENT})\\.jsx\\)\\((${IDENT}),\\{accountIcon:${IDENT},accountSwitcher:${IDENT},additionalItems:(${IDENT}),` +
+    `\\(0,(${IDENT})\\.jsx\\)\\((${IDENT}),\\{embeddedMenu:${IDENT},accountIcon:${IDENT},accountSwitcher:${IDENT},additionalItems:(${IDENT}),` +
       `[\\s\\S]{0,500}?onCloseMenu:(${IDENT}),`, "g"));
-  const legacySettings = unique(source, new RegExp(
-    `(${IDENT})=\\(0,${IDENT}\\.jsx\\)\\(${IDENT}\\.${IDENT},\\{id:"codex\\.profileDropdown\\.settingsPage",[^{}]{0,200}\\}\\)` +
-      `[\\s\\S]{0,350}?(${IDENT})=\\(0,(${IDENT})\\.jsx\\)\\((${IDENT})\\.(${IDENT}),` +
-      `\\{leftIconAsset:${IDENT}(?:\\.${IDENT})?,keyboardShortcut:${IDENT},onClick:${IDENT},children:\\1\\}\\)`, "g"));
-  const currentSettings = unique(source, new RegExp(
+  // The Settings row is its own component forwarding its props to the menu item.
+  const settings = unique(source, new RegExp(
     `(${IDENT})=\\(0,(${IDENT})\\.jsx\\)\\(${IDENT}\\.${IDENT},\\{id:"codex\\.profileDropdown\\.settingsPage",[^{}]{0,200}\\}\\)` +
       `[\\s\\S]{0,450}?(${IDENT})=\\(0,\\2\\.jsx\\)\\((${IDENT})\\.(${IDENT}),` +
       `\\{leftIconAsset:${IDENT}(?:\\.${IDENT})?,\\.\\.\\.${IDENT},children:\\1\\}\\)`, "g"));
-  const settings = currentSettings ?? legacySettings;
   const intl = unique(source, new RegExp(`(${IDENT})\\.formatMessage\\(\\{id:"codex\\.profileDropdown\\.copyUserIdForEmail"`, "g"));
-  const settingsOwner = currentSettings == null ? null : namedFunctionAt(source, currentSettings.index);
-  const currentRegular = settingsOwner == null ? null : unique(source, new RegExp(
-    `(${IDENT})=\\(0,${currentSettings[2]}\\.jsx\\)\\(${settingsOwner.name},\\{[^{}]{1,300}\\}\\)` +
-      `[\\s\\S]{0,500}?children:\\[(${IDENT}),(${IDENT}),null,\\1\\]`, "g"));
-  const legacyRegular = legacySettings == null ? null : unique(source, new RegExp(
-    `children:\\[(${IDENT}),(${IDENT}),null,${legacySettings[2].replace(/\$/g, "\\$")}\\]`, "g"));
-  const regular = currentRegular ?? legacyRegular;
-  if (!dispatch || !jsx || !regular || !settings || !intl) {
+  const settingsOwner = settings == null ? null : namedFunctionAt(source, settings.index);
+  const regular = settingsOwner == null ? null : unique(source, new RegExp(
+    `(${IDENT})=\\(0,${settings[2].replace(/\$/g, "\\$")}\\.jsx\\)\\(${settingsOwner.name.replace(/\$/g, "\\$")},\\{[^{}]{1,300}\\}\\)` +
+      `[\\s\\S]{0,500}?children:\\[(${IDENT}),(${IDENT}),\\1\\]`, "g"));
+  if (!services || !jsx || !regular || !settings || !intl) {
     console.warn("WARN: Account switcher profile-menu contract drifted - skipping patch");
     return source;
   }
   const [, jsxAlias, , additional, close] = jsx;
-  const runtimeAlias = currentSettings?.[2] ?? legacySettings?.[3];
-  const menuModule = currentSettings?.[4] ?? legacySettings?.[4];
-  const menuExport = currentSettings?.[5] ?? legacySettings?.[5];
-  const [, busModule, busExport] = dispatch;
+  const [, , runtimeAlias, , menuModule, menuExport] = settings;
+  const [, servicesModule] = services;
   const factory = moduleFactoryAt(source, settings.index);
-  const sameModule = factory != null && [dispatch.index, jsx.index, regular.index, intl.index]
+  const sameModule = factory != null && [services.index, jsx.index, regular.index, intl.index]
     .every((index) => index > factory.bodyStart && index < factory.end);
   if (!sameModule || runtimeAlias !== jsxAlias ||
-      ![jsxAlias, menuModule, busModule].every((name) => moduleImport(source, factory, name))) {
+      ![jsxAlias, menuModule, servicesModule].every((name) => moduleImport(source, factory, name))) {
     console.warn("WARN: Account switcher profile-menu module contract drifted - skipping patch");
     return source;
   }
@@ -136,8 +139,9 @@ function applyUi(source) {
   // only the menu's close callback and intl object come from the call site.
   const helpers = `/*${UI_MARKER}*/function codexLinuxAccountSwitcherRow(close,intl){` +
     `return(0,${jsxAlias}.jsx)(${menuModule}.${menuExport},{onClick:()=>{close();` +
-    `${busModule}.${busExport}.dispatchMessage("mcp-request",{hostId:"local",request:{id:"community-account-switcher-"+Date.now(),` +
-    `method:"community/accountSwitcher",params:{locale:intl.locale}}})},` +
+    `let server=${servicesModule}.appServices?.appServer;` +
+    `Promise.resolve(server?.request({hostId:"local",request:{id:"community-account-switcher-"+Date.now(),` +
+    `method:"community/accountSwitcher",params:{locale:intl.locale}}})).then(reply=>{reply?.[Symbol.dispose]?.()}).catch(()=>{})},` +
     `children:intl.locale?.startsWith("pl")?"Przełącz konto…":intl.locale?.startsWith("zh")?"切换账户…":"Switch account…"})}` +
     `function codexLinuxAccountSwitcherItems(items,close,intl){` +
     `return(0,${jsxAlias}.jsxs)(${jsxAlias}.Fragment,{children:[items,codexLinuxAccountSwitcherRow(close,intl)]})}`;
@@ -148,10 +152,8 @@ function applyUi(source) {
     { index: factory.bodyStart + (source.startsWith('"use strict";', factory.bodyStart) ? 13 : 0), old: "", replacement: helpers },
     { index: jsx.index, old: jsx[0], replacement: jsx[0].replace(`additionalItems:${additional},`,
       `additionalItems:codexLinuxAccountSwitcherItems(${additional},${close},${intl[1]}),`) },
-    { index: regular.index, old: regular[0], replacement: currentRegular == null
-      ? `children:[${regular[1]},${regular[2]},null,${legacySettings[2]},${row}]`
-      : regular[0].replace(`children:[${regular[2]},${regular[3]},null,${regular[1]}]`,
-        `children:[${regular[2]},${regular[3]},null,${regular[1]},${row}]`) },
+    { index: regular.index, old: regular[0], replacement: regular[0].replace(`children:[${regular[2]},${regular[3]},${regular[1]}]`,
+      `children:[${regular[2]},${regular[3]},${regular[1]},${row}]`) },
   ].sort((a, b) => b.index - a.index);
   for (const edit of edits) source = source.slice(0, edit.index) + edit.replacement + source.slice(edit.index + edit.old.length);
   return source;
@@ -161,7 +163,7 @@ const descriptors = [
   { id: "account-switcher-main", phase: "main-bundle", order: 20_970, ciPolicy: "optional", apply: applyMain },
   {
     id: "account-switcher-profile-menu", phase: "webview-asset", order: 20_970, ciPolicy: "optional",
-    assetNeedles: ['id:"codex.profileDropdown.settingsPage"', 'id:"codex.profileDropdown.copyUserIdForEmail"', '"avatar-overlay-open"', "onCloseMenu:"],
+    assetNeedles: ['id:"codex.profileDropdown.settingsPage"', 'id:"codex.profileDropdown.copyUserIdForEmail"', ".appServices?.avatarOverlay?.toggle(", "onCloseMenu:"],
     missingDescription: "profile dropdown bundle", apply: applyUi,
   },
 ];

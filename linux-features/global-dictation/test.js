@@ -48,6 +48,7 @@ function findHostExecutable(name) {
 const hostBash = findHostExecutable("bash");
 
 const {mainBundleFixture,applyPatchTwice,waylandPatchContext,fakeHelperChild}=require("../../scripts/patches/lib/global-shortcuts-portal.test-helpers.js");
+const DICTATION_COMMAND_IDS = 'linuxCommandId:{"primary":"globalDictationHold","single-tap":"globalDictationSingleTap"}[';
 
 function writeExecutable(filePath, body) {
   fs.writeFileSync(filePath, body, { mode: 0o755 });
@@ -147,9 +148,9 @@ test("global dictation stays disabled until selected", () => {
   }
 });
 
+// Recorder shape from the signed Linux 26.1209.21633 main-process chunk.
 const overlayFixture = `class Recorder {
-  async createWindow(){try{let e=await this.windowManager.createWindow({title:"Dictation",...bounds,appearance:"globalDictation",appServerEvents:"status-only",show:!1,initialRoute:route,focusable:!1});return e}catch{return null}}
-  async waitForRenderer(e){this.rendererReadyWebContentsId!==e.webContents.id&&await this.rendererReadyPromise}
+  positionWindow(e){let t=th.screen.getDisplayNearestPoint(th.screen.getCursorScreenPoint()).workArea;e.setBounds({...bounds,x:Math.round(t.x+(t.width-bounds.width)/2),y:Math.max(t.y,t.y+t.height-bounds.height-16)},!1)}async createWindow(){try{let e=await this.windowManager.createWindow({title:"Dictation",...bounds,appearance:"globalDictation",appServerEvents:"status-only",show:!1,initialRoute:route,focusable:!1});return e.setAlwaysOnTop(!0,"floating"),this.positionWindow(e),e}catch{return null}}
 }`;
 
 test("the launcher opts into the Hyprland title only when Lua window rules are available", (t) => {
@@ -194,6 +195,10 @@ test("Hyprland placement is scoped to native Wayland and does not delay recordin
   const Recorder = vm.runInNewContext(`${source};Recorder`, {
     bounds: { width: 720, height: 180 },
     route: "/dictation",
+    th: { screen: {
+      getCursorScreenPoint: () => ({ x: 10, y: 10 }),
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+    } },
     process,
     require(name) {
       if (name === "electron") {
@@ -208,7 +213,8 @@ test("Hyprland placement is scoped to native Wayland and does not delay recordin
     },
   });
   const recorder = new Recorder();
-  recorder.windowManager = { createWindow: async (options) => ({ options, webContents: { id: 1 } }) };
+  recorder.windowManager = { createWindow: async (options) => ({ options, webContents: { id: 1 },
+    setAlwaysOnTop() {}, setBounds(bounds) { this.bounds = bounds; } }) };
   const window = await recorder.createWindow();
   assert.equal(window.options.title, title);
   assert.equal(window.options.lockTitle, true);
@@ -216,17 +222,11 @@ test("Hyprland placement is scoped to native Wayland and does not delay recordin
   assert.equal(window.options.focusable, false);
   assert.equal(commands.length, 1, "prepare placement while the window is still hidden");
 
-  let held = true;
-  const messages = [];
-  const recording = recorder.waitForRenderer(window).then(() => {
-    if (held) messages.push("start");
-  });
-  await new Promise(setImmediate);
-  held = false;
-  if (messages.length) messages.push("stop");
-  assert.deepEqual(messages, ["start", "stop"], "releasing the key must work while compositor IPC is still pending");
-  await recording;
-  await recorder.waitForRenderer(window);
+  // Placement is fire-and-forget: the overlay is positioned while compositor IPC is pending.
+  window.bounds = null;
+  recorder.positionWindow(window);
+  assert.equal(window.bounds.y, 1080 - 180 - 16, "positioning must not wait for the compositor");
+  recorder.positionWindow(window);
   assert.equal(commands.length, 3, "refresh the scoped rule when the overlay opens again");
   for (const { command, args, timeout, done } of commands) {
     assert.equal(command, "hyprctl");
@@ -252,7 +252,7 @@ test("Hyprland placement is scoped to native Wayland and does not delay recordin
 
   ozonePlatform = "x11";
   const xwayland = await recorder.createWindow();
-  await recorder.waitForRenderer(xwayland);
+  recorder.positionWindow(xwayland);
   assert.equal(xwayland.options.title, "Dictation");
   assert.equal(xwayland.options.lockTitle, undefined);
   assert.equal(commands.length, 3);
@@ -260,7 +260,7 @@ test("Hyprland placement is scoped to native Wayland and does not delay recordin
   ozonePlatform = "wayland";
   process.env.CODEX_LINUX_DICTATION_HYPRLAND = "0";
   const otherDesktop = await recorder.createWindow();
-  await recorder.waitForRenderer(otherDesktop);
+  recorder.positionWindow(otherDesktop);
   assert.equal(otherDesktop.options.title, "Dictation");
   assert.equal(otherDesktop.options.lockTitle, undefined);
   assert.equal(commands.length, 3);
@@ -278,7 +278,7 @@ const [overlayDescriptor] = normalizePatchDescriptors([
 test("Hyprland overlay reports a missing lifecycle anchor as an optional skip", (t) => {
   const chunks = [
     { name: "unrelated.js", source: "class Unrelated {}" },
-    { name: "overlay.js", source: overlayFixture.replace("waitForRenderer", "waitForReady") },
+    { name: "overlay.js", source: overlayFixture.replace("positionWindow(e){", "placeWindow(e){") },
   ];
   t.mock.method(console, "warn", () => {});
   const report = createPatchReport();
@@ -326,7 +326,7 @@ test("main patch installs into exactly one signed main-process chunk", { skip: !
       patchedChunks.push(name);
       assert.equal(applyLinuxGlobalDictationMainProcessPatch(patched), patched, name);
       assert.doesNotThrow(() => new vm.Script(patched, { filename: name }), name);
-      for (const marker of ['linuxCommandId:"globalDictationHold"', 'linuxCommandId:"globalDictationSingleTap"',
+      for (const marker of [DICTATION_COMMAND_IDS,
         "codexLinuxGlobalDictationReleaseWatcher(", "await codexLinuxGlobalDictationPasteX11()",
         "Modifier-only shortcuts are not supported for global dictation on Linux.", "codex-linux-global-shortcuts-portal-v1"]) {
         assert.ok(patched.includes(marker), `${name}: ${marker}`);
@@ -381,15 +381,18 @@ test("dictation registration failures clean up only their own action", () => {
   assert.deepEqual(removed, ["hold", "toggle"]);
 });
 
-test("main patch rejects retired, partial, duplicate, and ambiguous toggle registrations", () => {
-  const current = 'eA(e,{onRegistrationChanged:()=>this.publishShortcutRecovery(),onPressed:()=>{this.setupWindowFocused||(this.ensureHotkeyReleaseWatchers(),this.shortcutGestures.press("single-tap",Wl(e)||"win32"===process.platform&&oP(e)))},onReleased:()=>{this.setupWindowFocused||this.shortcutGestures.release("single-tap")},onCancelled:()=>{this.setupWindowFocused||this.shortcutGestures.cancelPress("single-tap")}},{bareModifierTrigger:"cancellablePress",ownership:t})';
-  const retired = 'eA(e,{onPressed:()=>{this.handleToggleHotkeyPressed()}},{bareModifierTrigger:"release",ownership:t})';
+test("main patch rejects retired, partial, duplicate, and ambiguous gesture registrations", () => {
+  const current = 'registerGesture(e,t,r){return eA(e,{onRegistrationChanged:()=>this.publishShortcutRecovery(),onPressed:()=>{this.setupWindowFocused||(this.ensureHotkeyReleaseWatchers(),this.shortcutGestures.press("primary"===r&&this.hasSharedHotkey()?"shared":r,Wl(e)||"win32"===process.platform&&oP(e)))},onReleased:()=>{this.setupWindowFocused||this.shortcutGestures.release(r)},onCancelled:()=>{this.setupWindowFocused||this.shortcutGestures.cancelPress(r)}},{ownership:t,bareModifierTrigger:"cancellablePress"})}';
+  const retired = 'registerGesture(e,t,r){return eA(e,{onPressed:()=>{this.shortcutGestures.press(r)}},{ownership:t,bareModifierTrigger:"cancellablePress"})}';
   const fixture = mainBundleFixture();
+  assert.ok(fixture.includes(current));
   const variants = {
     retired: fixture.replace(current, retired),
-    partial: fixture.replace(',onCancelled:()=>{this.setupWindowFocused||this.shortcutGestures.cancelPress("single-tap")}', ""),
-    duplicate: fixture.replace(current, `${current},${current}`),
-    ambiguous: fixture + `function duplicate(e,t){return ${current}}`,
+    partial: fixture.replace(",onCancelled:()=>{this.setupWindowFocused||this.shortcutGestures.cancelPress(r)}", ""),
+    duplicate: fixture.replace(current, `${current}${current.replace("registerGesture(", "registerGestureAgain(")}`),
+    ambiguous: fixture + `class Duplicate{${current}}`,
+    "unknown gesture": fixture.replace('this.registerGesture(e,t,"single-tap")', 'this.registerGesture(e,t,"double-tap")'),
+    "extra caller": fixture.replace("deactivateLifecycle(){", 'deactivateLifecycle(){this.registerGesture(e,t,r);'),
   };
 
   for (const [name, source] of Object.entries(variants)) {
@@ -400,13 +403,11 @@ test("main patch rejects retired, partial, duplicate, and ambiguous toggle regis
 
 test("main patch handles dollar signs in minified identifiers", () => {
   const source = mainBundleFixture()
-    .split("eA")
-    .join("e$A")
-    .split("Lk")
-    .join("L$k");
+    .replace(/\beA\b/g, () => "e$A")
+    .replace(/\bLk\b/g, () => "L$k");
   const patched = applyPatchTwice(source);
   assert.match(patched, /function e\$A\(e,t,r\)/);
-  assert.match(patched, /e\$A\(e,\{linuxCommandId:"globalDictationHold",onRegistrationChanged:/);
+  assert.ok(patched.includes(`registerGesture(e,t,r){return e$A(e,{${DICTATION_COMMAND_IDS}r],onRegistrationChanged:`));
   assert.match(patched, /uV\(e\)\)return"Modifier-only shortcuts/);
 });
 
@@ -537,6 +538,7 @@ test("settings patch reaches every signed dictation scope owner", {
     });
     assert.equal(check.status, 0, name);
   }
+  // Signed stable 26.1212.21740 has six selector owners.
   assert.equal(patchedNames.length, 6, patchedNames.join(","));
 });
 

@@ -37,11 +37,14 @@ function sharedTransportClassSource(webSocketTransport) {
 
 const CURRENT_DAEMON_PATTERN = /new ([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\(\{hostConfig:this\.options\.hostConfig,websocketUrl:"ws:\/\/localhost\/rpc",createConnection:/gu;
 const CURRENT_FACTORY_PATTERN = /function\((?<options>[A-Za-z_$][\w$]*),(?<host>[A-Za-z_$][\w$]*),(?<overrides>[A-Za-z_$][\w$]*)\)\{let\{isPackaged:(?<packaged>[A-Za-z_$][\w$]*)=!1,\.\.\.(?<rest>[A-Za-z_$][\w$]*)\}=\k<options>\.options;/gu;
-const CURRENT_CONFIGURE_PATTERN = /getConfigOverrides:async\(\)=>\{let\{overrides:([A-Za-z_$][\w$]*),windowsFrameworkRoot:([A-Za-z_$][\w$]*)\}=await ([A-Za-z_$][\w$]*)\(\);return\(0,([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\)\(\2\),\1\}/gu;
+const CURRENT_CONFIGURE_PATTERN = /getConfigOverrides:async\(\)=>\{let\{overrides:([A-Za-z_$][\w$]*),windowsFrameworkRoot:([A-Za-z_$][\w$]*)\}=await ([A-Za-z_$][\w$]*)\(\);return ([A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*)\(\2\),\1\}/gu;
 
 const TRANSPORT_MARKER = "class CodexLinuxSharedAppServerSocketTransport";
 const FACTORY_METHOD = "createLinuxSharedSocket";
 const IDENTIFIER = "[A-Za-z_$][\\w$]*";
+// Rspack minifies round module ids into exponent literals such as 43e3.
+const MODULE_ID = "\\d+(?:e\\d+)?";
+const moduleKey = (id) => String(Number(id));
 const LOCAL_CONSTRUCTOR = new RegExp(
   `^return (?<native>new )?(?<constructorRef>${IDENTIFIER}\\.${IDENTIFIER})(?<shared>\\.${FACTORY_METHOD})?\\(\\{`,
 );
@@ -54,23 +57,40 @@ const MODULE_TABLE_HEADER = new RegExp(
   `^\\(\\(\\)=>\\{var (?:${IDENTIFIER},)*${IDENTIFIER}=\\{`,
 );
 
+// The signed bundle carries a Sentry debug-ID IIFE before the Rspack table.
+// Recognize that instrumentation specifically, not arbitrary pre-table statements.
+const SENTRY_DEBUG_PROLOGUE = new RegExp(
+  '^\\s*!function\\(\\)\\{try\\{var ' +
+  '(?<root>' + IDENTIFIER + ')="undefined"!=typeof window\\?window:' +
+  '"undefined"!=typeof global\\?global:"undefined"!=typeof globalThis\\?globalThis:' +
+  '"undefined"!=typeof self\\?self:\\{\\},(?<stack>' + IDENTIFIER + ')=' +
+  '\\(new \\k<root>\\.Error\\)\\.stack;\\k<stack>&&\\(' +
+  '\\k<root>\\._sentryDebugIds=\\k<root>\\._sentryDebugIds\\|\\|\\{\\},' +
+  '\\k<root>\\._sentryDebugIds\\[\\k<stack>\\]="[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"\\)' +
+  '\\}catch\\(' + IDENTIFIER + '\\)\\{\\}\\}\\(\\);\\s*',
+  'u',
+);
+
 // Match the current Rspack module table. Braces inside minified strings and
 // regular expressions must not change the module boundaries.
 function readRspackModules(source) {
-  const table = MODULE_TABLE_HEADER.exec(source);
+  const prologue = SENTRY_DEBUG_PROLOGUE.exec(source)?.[0].length ?? 0;
+  const table = MODULE_TABLE_HEADER.exec(source.slice(prologue));
   if (table == null) return null;
-  const header = new RegExp(`(\\d+)\\(((?:${IDENTIFIER}(?:,${IDENTIFIER}){0,2})?)\\)\\{`, "y");
+  const header = new RegExp(`(${MODULE_ID})\\(((?:${IDENTIFIER}(?:,${IDENTIFIER}){0,2})?)\\)\\{`, "y");
   const modules = new Map();
-  let index = table[0].length;
+  let index = prologue + table[0].length;
   while (index < source.length) {
     header.lastIndex = index;
     const match = header.exec(source);
-    if (match == null || modules.has(match[1])) return null;
+    if (match == null) return null;
+    const id = moduleKey(match[1]);
+    if (modules.has(id)) return null;
     const start = header.lastIndex;
     const end = findMatchingBrace(source, start - 1);
     if (end < 0) return null;
     const [, exportsName, requireName] = match[2].split(",");
-    modules.set(match[1], { start, end, exportsName, requireName });
+    modules.set(id, { start, end, exportsName, requireName });
     if (source[end + 1] === "}") return modules;
     if (source[end + 1] !== ",") return null;
     index = end + 2;
@@ -87,7 +107,7 @@ function isAtModuleScope(source, owner, offset) {
 function findModuleImport(source, owner, binding) {
   if (owner.requireName == null) return null;
   const pattern = new RegExp(
-    `(?:^|[;}])var ${escapeRegExp(binding)}=${escapeRegExp(owner.requireName)}\\((\\d+)\\)(?=[,;])`,
+    `(?:^|[;}])var ${escapeRegExp(binding)}=${escapeRegExp(owner.requireName)}\\((${MODULE_ID})\\)(?=[,;])`,
     "gu",
   );
   const matches = [...source.slice(owner.start, owner.end).matchAll(pattern)];
@@ -95,12 +115,14 @@ function findModuleImport(source, owner, binding) {
   const [match] = matches;
   const varOffset = owner.start + match.index + match[0].indexOf("var ");
   if (!isAtModuleScope(source, owner, varOffset)) return null;
-  return { id: match[1], bindingOffset: varOffset + "var ".length };
+  return { id: moduleKey(match[1]), bindingOffset: varOffset + "var ".length };
 }
 
 function bareBindingOffsets(source, start, end, binding) {
+  // Short rspack export names (`S.w`) are member accesses, not bare uses;
+  // a spread (`...w`) still is one.
   const pattern = new RegExp(
-    `(?<![\\w$])${escapeRegExp(binding)}(?![\\w$.])`,
+    `(?<![\\w$])(?<!(?<!\\.)\\.)${escapeRegExp(binding)}(?![\\w$.])`,
     "gu",
   );
   const offsets = [];

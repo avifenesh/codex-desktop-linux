@@ -4,8 +4,11 @@
 const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const http = require("node:http");
+const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
+const { pipeline } = require("node:stream/promises");
 
 const DEFAULT_REPOSITORY = "https://persistent.oaistatic.com/codex-app-prod/linux/deb";
 const EXPECTED_FINGERPRINT = "3BFA0E4AE8B8CC16A2D9BA684A3B4A566C4660E4";
@@ -127,46 +130,164 @@ function verifyPackageControl(filePath, expected) {
   }
 }
 
-async function download(url, destination) {
-  const response = await fetch(url, { redirect: "follow" });
-  if (!response.ok) throw new Error(`Download failed (${response.status}) for ${url}`);
-  const directory = path.dirname(destination);
-  fs.mkdirSync(directory, { recursive: true });
-  const output = fs.createWriteStream(destination, { mode: 0o600 });
+const MAX_DOWNLOAD_REDIRECTS = 20;
+const DOWNLOAD_IDLE_TIMEOUT_MS = 300_000;
+
+// Download over node:http(s) (HTTP/1.1), not fetch(): since Node 26, fetch()
+// negotiates HTTP/2, whose small flow-control window throttles the ~500 MB
+// package to ~1 MB/s on higher-latency links (#1717).
+function openDownload(url, idleTimeoutMs, redirectsLeft = MAX_DOWNLOAD_REDIRECTS) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const client = { "http:": http, "https:": https }[target.protocol];
+    if (client == null) {
+      reject(new Error(`Unsupported download protocol for ${url}`));
+      return;
+    }
+    const request = client.get(target, (response) => {
+      const status = response.statusCode;
+      if (status >= 300 && status < 400 && response.headers.location != null) {
+        response.resume();
+        if (redirectsLeft <= 0) {
+          reject(new Error(`Too many redirects for ${url}`));
+          return;
+        }
+        let redirect;
+        try {
+          redirect = new URL(response.headers.location, target);
+        } catch {
+          reject(new Error(`Invalid redirect URL for ${url}`));
+          return;
+        }
+        openDownload(redirect.href, idleTimeoutMs, redirectsLeft - 1).then(resolve, reject);
+        return;
+      }
+      if (status < 200 || status >= 300) {
+        response.resume();
+        reject(new Error(`Download failed (${status}) for ${url}`));
+        return;
+      }
+      resolve(response);
+    });
+    request.setTimeout(idleTimeoutMs, () => {
+      const error = new Error(`Download stalled for ${idleTimeoutMs / 1000}s: ${url}`);
+      request.res?.destroy(error);
+      request.destroy(error);
+    });
+    request.on("error", reject);
+  });
+}
+
+async function download(url, destination, options = {}) {
+  const log = options.log ?? console.error;
+  const started = Date.now();
+  let received = 0;
+  let total = options.size;
+  let waiting = true;
+  const label = path.basename(new URL(url).pathname);
+  const tty = options.log == null && process.stderr.isTTY && process.env.TERM !== "dumb";
+  const clearLine = "\r\x1b[2K";
+  const progress = (final = false) => {
+    const elapsed = (Date.now() - started) / 1000;
+    const mib = bytes => (bytes / 1048576).toFixed(1);
+    const percent = total ? `${Math.min(100, received / total * 100).toFixed(1)}%` : "";
+    const speed = `${mib(received / Math.max(elapsed, 0.001))} MiB/s`;
+    const detail = waiting
+      ? `waiting for response (${elapsed.toFixed(0)}s)`
+      : `${mib(received)}${total ? ` / ${mib(total)}` : ""} MiB${percent ? ` (${percent})` : ""}, ${speed}`;
+    if (!tty) return log(`[INFO] ${label}: ${detail}`);
+
+    // Leave the last column empty to avoid wrapping; shorten the name first.
+    const width = (process.stderr.columns || 80) - 1;
+    const nameWidth = width - "[INFO] : ".length - detail.length;
+    const compact = waiting ? detail : [percent, speed].filter(Boolean).join(", ");
+    const line = nameWidth > 0
+      ? `[INFO] ${label.length > nameWidth ? `${label.slice(0, nameWidth - 1)}…` : label}: ${detail}`
+      : `[INFO] ${detail.length + "[INFO] ".length <= width ? detail : compact}`;
+    process.stderr.write(`${clearLine}${line.slice(0, width)}${final ? "\n" : ""}`);
+  };
+  let ticker;
+  if (options.progress) {
+    progress();
+    ticker = setInterval(progress, options.progressIntervalMs ?? (tty ? 1000 : 10_000));
+  }
+  let response;
   try {
-    if (response.body != null) {
-      for await (const chunk of response.body) {
-        if (!output.write(chunk)) {
-          await new Promise((resolve, reject) => {
-            const onDrain = () => {
-              output.removeListener("drain", onDrain);
-              output.removeListener("error", onError);
-              resolve();
-            };
-            const onError = (error) => {
-              output.removeListener("drain", onDrain);
-              output.removeListener("error", onError);
-              reject(error);
-            };
-            output.once("drain", onDrain);
-            output.once("error", onError);
-          });
+    response = await openDownload(url, options.idleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS);
+    waiting = false;
+    total ??= Number(response.headers["content-length"]) || undefined;
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    await pipeline(response, async function* (source) {
+      for await (const chunk of source) {
+        received += chunk.length;
+        yield chunk;
+      }
+    }, fs.createWriteStream(destination, { mode: 0o600 }));
+    if (options.progress) progress(true);
+  } catch (error) {
+    if (options.progress && tty) process.stderr.write(clearLine);
+    if (response) {
+      response.destroy();
+      try {
+        fs.unlinkSync(destination);
+      } catch {}
+    }
+    throw error;
+  } finally {
+    clearInterval(ticker);
+  }
+}
+
+async function resolvePackageBody(metadata, repository, packagePath, options) {
+  const log = options.log ?? console.error;
+  const cachedPath = options.cacheDir == null
+    ? null : path.resolve(options.cacheDir, `${metadata.sha256}.deb`);
+  if (cachedPath && fs.existsSync(cachedPath)) {
+    if (options.progress) log(`[INFO] Checking cached chatgpt ${metadata.version} (${metadata.architecture})`);
+    try {
+      if (!fs.lstatSync(cachedPath).isFile()) throw new Error("Cache entry is not a regular file");
+      fs.copyFileSync(cachedPath, packagePath, fs.constants.COPYFILE_FICLONE);
+      verifyIndexedFile(packagePath, metadata, "Cached package");
+      verifyPackageControl(packagePath, metadata);
+      if (options.progress) log(`[INFO] Cache hit: ${cachedPath}`);
+      return;
+    } catch (error) {
+      fs.rmSync(packagePath, { force: true });
+      if (options.progress) log(`[INFO] Cache invalid; downloading a replacement: ${error.message}`);
+    }
+  }
+
+  await download(`${repository}/${metadata.repositoryPath}`, packagePath, { ...options, size: metadata.size });
+  if (options.progress) log(`[INFO] Verifying downloaded chatgpt ${metadata.version} (${metadata.architecture})`);
+  verifyIndexedFile(packagePath, metadata, "Downloaded package");
+  verifyPackageControl(packagePath, metadata);
+  if (cachedPath) {
+    const cacheDir = path.dirname(cachedPath);
+    const partialPath = `${cachedPath}.${crypto.randomUUID()}.part`;
+    try {
+      fs.mkdirSync(cacheDir, { recursive: true });
+      // Don't prune entries published by other builds during this write.
+      const previousEntries = fs.readdirSync(cacheDir, { withFileTypes: true });
+      try {
+        fs.copyFileSync(packagePath, partialPath, fs.constants.COPYFILE_FICLONE);
+        const existing = fs.lstatSync(cachedPath, { throwIfNoEntry: false });
+        if (existing && !existing.isFile()) throw new Error("Cache entry is not a regular file");
+        fs.renameSync(partialPath, cachedPath);
+      } finally {
+        fs.rmSync(partialPath, { force: true });
+      }
+      if (options.progress) log(`[INFO] Cached package: ${cachedPath}`);
+      for (const entry of previousEntries) {
+        if (entry.isFile() && /^[a-f0-9]{64}\.deb$/.test(entry.name) && entry.name !== path.basename(cachedPath)) {
+          const stalePath = path.join(cacheDir, entry.name);
+          if (fs.lstatSync(stalePath, { throwIfNoEntry: false })?.isFile()) {
+            fs.rmSync(stalePath, { force: true });
+          }
         }
       }
+    } catch (error) {
+      log(`[WARN] Could not update package cache at ${cacheDir}: ${error.message}`);
     }
-    await new Promise((resolve, reject) => {
-      output.end((error) => {
-        if (error) reject(error);
-        else resolve();
-      });
-      output.once("error", reject);
-    });
-  } catch (error) {
-    output.destroy();
-    try {
-      fs.unlinkSync(destination);
-    } catch {}
-    throw error;
   }
 }
 
@@ -223,7 +344,8 @@ async function resolveOfficialPackage(options, expectedFingerprint = EXPECTED_FI
     fs.writeFileSync(keyPath, Buffer.from(keyBase64, "base64"), { mode: 0o600 });
 
     const inReleasePath = path.join(outputDir, "InRelease");
-    await download(`${repository}/dists/stable/InRelease`, inReleasePath);
+    await download(`${repository}/dists/stable/InRelease`, inReleasePath, options);
+    if (options.progress) (options.log ?? console.error)("[INFO] Verifying stable InRelease signature");
     const releasePayload = verifyInRelease(inReleasePath, keyPath, expectedFingerprint);
     const releaseEntries = parseReleaseSha256(releasePayload);
     const packagesRelative = `main/binary-${architecture}/Packages`;
@@ -231,7 +353,7 @@ async function resolveOfficialPackage(options, expectedFingerprint = EXPECTED_FI
     if (!indexedPackages) throw new Error(`Signed InRelease does not index ${packagesRelative}`);
 
     const packagesPath = path.join(outputDir, `Packages.${architecture}`);
-    await download(`${repository}/dists/stable/${packagesRelative}`, packagesPath);
+    await download(`${repository}/dists/stable/${packagesRelative}`, packagesPath, options);
     verifyIndexedFile(packagesPath, indexedPackages, packagesRelative);
     metadata = selectChatgptPackage(fs.readFileSync(packagesPath, "utf8"), architecture);
   } catch (error) {
@@ -242,17 +364,22 @@ async function resolveOfficialPackage(options, expectedFingerprint = EXPECTED_FI
 
   let packagePath = null;
   if (!options.metadataOnly) {
-    packagePath = localPackagePath ?? path.join(outputDir, `chatgpt_${metadata.version}_${architecture}.deb`);
-    if (localPackagePath == null) await download(`${repository}/${metadata.repositoryPath}`, packagePath);
-    try {
-      verifyIndexedFile(packagePath, metadata, path.basename(packagePath));
-      verifyPackageControl(packagePath, metadata);
-    } catch (error) {
-      if (localPackagePath == null) throw error;
-      const context = typeof error.code === "string"
-        ? "Could not read the local package for verification against the current signed stable release."
-        : `Local package does not match the current signed stable release (${metadata.version}, ${architecture}).`;
-      throw localPackageVerificationFailure(error, context);
+    packagePath = localPackagePath;
+    if (packagePath == null) {
+      packagePath = path.join(outputDir, `chatgpt_${metadata.version}_${architecture}.deb`);
+      await resolvePackageBody(metadata, repository, packagePath, options);
+    }
+    if (localPackagePath != null) {
+      try {
+        if (options.progress) (options.log ?? console.error)("[INFO] Verifying local package against signed stable index");
+        verifyIndexedFile(packagePath, metadata, path.basename(packagePath));
+        verifyPackageControl(packagePath, metadata);
+      } catch (error) {
+        const context = typeof error.code === "string"
+          ? "Could not read the local package for verification against the current signed stable release."
+          : `Local package does not match the current signed stable release (${metadata.version}, ${architecture}).`;
+        throw localPackageVerificationFailure(error, context);
+      }
     }
   }
   const result = {
@@ -267,8 +394,14 @@ async function resolveOfficialPackage(options, expectedFingerprint = EXPECTED_FI
 async function main() {
   const args = process.argv.slice(2);
   const values = {};
+  let progress = false;
   let metadataOnly = false;
   for (let i = 0; i < args.length;) {
+    if (args[i] === "--progress") {
+      progress = true;
+      i += 1;
+      continue;
+    }
     if (args[i] === "--metadata-only") {
       metadataOnly = true;
       i += 1;
@@ -281,7 +414,7 @@ async function main() {
     i += 2;
   }
   if (!values["--output-dir"] || !values["--metadata"] || !values["--key-base64"]) {
-    throw new Error("Usage: upstream-linux-package.js --output-dir DIR --metadata FILE --key-base64 FILE [--arch ARCH] [--repository URL] [--metadata-only | --local-package FILE]");
+    throw new Error("Usage: upstream-linux-package.js --output-dir DIR --metadata FILE --key-base64 FILE [--arch ARCH] [--repository URL] [--cache-dir DIR] [--progress] [--metadata-only | --local-package FILE]");
   }
   const result = await resolveOfficialPackage({
     outputDir: values["--output-dir"],
@@ -290,6 +423,8 @@ async function main() {
     architecture: values["--arch"] ?? os.arch(),
     repository: values["--repository"],
     metadataOnly,
+    progress,
+    cacheDir: values["--cache-dir"],
     localPackagePath: values["--local-package"],
   });
   process.stdout.write(`${result.path ?? values["--metadata"]}\n`);
@@ -303,6 +438,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  download,
   EXPECTED_FINGERPRINT,
   extractClearSignedPayload,
   mapMachineArch,

@@ -19,12 +19,10 @@ const {
   LOCAL_DEFAULT_PATCH_MARKER,
   LOCAL_COMPOSER_CONFIG_MARKER,
   LOCAL_COMPOSER_RESOLVER_MARKER,
-  SLIDER_PATCH_MARKER,
   applyCatalogPatch,
   applyExistingChatOptimisticPatch,
   applyLocalComposerConfigPatch,
   applyLocalComposerResolverPatch,
-  applySliderMinimumPatch,
   catalogAssetMatch,
   catalogPatchContract,
   codexLinuxModelPickerDefaultPresets,
@@ -32,12 +30,8 @@ const {
   normalizePresets,
   localComposerConfigContract,
   localComposerResolverContract,
-  sliderAssetMatch,
-  sliderPatchContract,
   upstreamDefaultSelectionAssetMatch,
   upstreamDefaultSelectionContract,
-  upstreamResetEffectAssetMatch,
-  upstreamResetEffectContract,
 } = require("./patch.js");
 
 function context(presets) {
@@ -117,14 +111,14 @@ function defaultOptionBuilderModule(name = "o") {
     `function ${name}(e,{isTppConversation:t=!1,includeSyntheticDefault:n=!1,paidModelFallbackEnabled:r=!1}){`,
     "let i=e?.versionOptions?.find(({slugs:t,options:n})=>t.includes(e.defaultModelSlug)&&n.length>0)?.options??e?.options??[],",
     "s=e?.sliderSettings?.length?e.sliderSettings:d(i,t);",
-    "return{defaultOption:n||r?{...c(e,i,s),isDefault:!0}:void 0,",
+    "return{defaultOption:n||r?c(e,i,s):void 0,",
     "versionOptions:e?.versionOptions?.map(n=>({...r?c(e,n.options,s):l(e,n.options,{isTppConversation:t}),version:n}))??[]}}",
     "function l(e,t,{isTppConversation:n=!1}={}){",
     "let r=e?.sliderSettings?.filter(({modelSlug:e})=>t.some(({slug:t})=>t===e))??[];",
     "return c(e,t,[...d(t,n),...r])}",
     "function d(e,t){return e.flatMap(({slug:e,thinkingEffort:n})=>t&&null==n?[]:[{modelSlug:e,thinkingEffort:n??null}])}",
     "function c(e,t,n){let r=n.flatMap(({modelSlug:n,thinkingEffort:r})=>t.find(e=>e.slug===n&&(e.thinkingEffort??null)===r)??[]);",
-    "return{isDefault:!1,options:[...t,...r],powerSettings:n}}",
+    "return{options:[...t,...r],powerSettings:n}}",
     `n.d(t,{nX:()=>${name}})`,
   ].join("");
 }
@@ -137,79 +131,82 @@ function defaultOptionBuilderFixture(module = defaultOptionBuilderModule()) {
   });
 }
 
-function upstreamResetEffectFixture(name = "ResetPowerPicker", memoized = false) {
-  const effect =
-    "E=()=>{if(!i){if(!C){b.current=null;return}null!=x&&null!=S&&b.current!==S&&(b.current=S,T(x))}}";
-  return [
-    `function ${name}(e){`,
-    "let{canRenderPowerPickerSurface:n,fallbackPowerSelection:r,isModelSettingsLoading:i,menuView:a,onReset:o,powerSelectionsWithXHigh:s,resetContextKey:c,selectedPowerSelectionWithXHigh:l,showXHighInSimplePicker:u}=e,",
-    "h=n&&s.length>0,v=(0,Picker.resolveFallback)({canInitializePowerPicker:h,fallbackPowerSelection:r,menuView:a,selectedPowerSelection:l,showXHighInSimplePicker:u});",
-    'let y=v,b=(0,React.useRef)(null),x=y?.id??null,S=null==x?null:`${c}:${x}`,C=!u&&h&&"simple"===a,w;',
-    "w=e=>{y?.id===e&&o(y)};let T=(0,React.useEffectEvent)(w),E;",
-    memoized
-      ? `cache[0]!==C||cache[4]!==i?(${effect},cache[0]=C,cache[4]=i,cache[1]=E):E=cache[1];`
-      : `${effect};`,
-    memoized
-      ? "let D;return cache[2]!==C?(D=[x,S,C,i],cache[2]=C,cache[3]=D):D=cache[3],(0,React.useEffect)(E,D),s}"
-      : "let D=[x,S,C,i];return(0,React.useEffect)(E,D),s}",
-    "function Next(){}",
-  ].join("");
-}
-
-function sliderFixture(name = "Wkr") {
-  return [
-    `function ${name}(e){`,
-    "let powerSelectionsWithXHigh=e,fallbackPowerSelection=e,",
-    "show_xhigh_in_simple_picker=true,canInitializePowerPicker=true;",
-    "if(powerSelectionsWithXHigh.length>=3)return powerSelectionsWithXHigh;",
-    "return fallbackPowerSelection.length>=3?fallbackPowerSelection:[]}",
-    "function Next(){}",
-  ].join("");
-}
-
 function localComposerResolverFixture(name = "LocalPower") {
   return [
-    `function ${name}(e,{removeXHigh:t=false,sliderModelsConfig:n,stripGptPrefix:r=true}={}){`,
+    `function ${name}(e,{sliderModelsConfig:n,stripGptPrefix:r=true}={}){`,
     "if(n!=null){let i=MapModels(e,{stripGptPrefix:r});for(let a of n.presets){",
-    'let n=a.filter(({reasoning_effort:e})=>!t||"xhigh"!==e).flatMap(({model:e,reasoning_effort:t})=>{let n=i.find(n=>n.model===e&&n.reasoningEffort===t);return null==n?[]:[n]}),o=unique(resolve(n,e,r),({id:e})=>e);',
+    "let n=a.flatMap(({model:e,reasoning_effort:t})=>{let n=i.find(n=>n.model===e&&n.reasoningEffort===t);return null==n?[]:[n]}),o=unique(resolve(n,e,r),({id:e})=>e);",
     "if(o.length>=3)return o}}let i=fallbackA(e);if(i.length>=3)return i;",
     "let a=fallbackB(e);return a.length>=3?a:[]}",
     "function Next(){}",
   ].join("");
 }
 
+// Current composer: props are destructured in the parameter list and one
+// Default fallback helper serves the Default menu entry and selection checks.
 function localComposerFixture(name = "LocalComposer") {
   return [
-    `function ${name}(available,serverConfig,conversationId,manualSelection){`,
+    `function ${name}({available:available,serverConfig:serverConfig,conversationId:conversationId,manualSelection:manualSelection}){`,
     "let host={hostId:`local`,cwd:`/repo`},hostId=host.hostId;",
-    "modelsForPicker(available);let{setDefaultModelAndReasoningEffort:setDefault}=selection,draftSelection=null;",
-    "let He=available.find(Wqr),Ue=Power(available,{includeUltraInSlider:true,sliderModelsConfig:hosted?hostedConfig:serverConfig,stripGptPrefix:true}),",
-    "Ge=Ue,Ke=(0,Picker.zae)(Ge,null==He?void 0:`${He.model}:${He.defaultReasoningEffort}`);",
-    "picker({resetContextKey:JSON.stringify([conversationId,hostId,host.cwd])});",
-    "composer.mode.local.model.custom;async function choose(e,t){let n=normalize(e);await (null==draftSelection?select(n,t):draftSelection.setModelAndReasoningEffort(n,t))}",
-    "function normalize(e){return e}let selected=manualSelection?choose(`gpt-5.6-sol`,`high`):null;",
-    "let reset=(0,Picker.zae)(Ue,null==He?void 0:`${He.model}:${He.defaultReasoningEffort}`);",
-    "render({onSelectDefault:reset});",
-    "return{powerSelections:Ue,fallback:Ke,reset,selected}}",
+    "modelsForPicker(available);let{setDefaultModelAndReasoningEffort:setDefault}=selection;",
+    "let He=available.find(Wqr),Ue=Power(available,{sliderModelsConfig:hosted?hostedConfig:serverConfig,stripGptPrefix:true});",
+    "function fallback(e=Ue){return Picker.zae(e,null==He?void 0:`${He.model}:${He.defaultReasoningEffort}`)}",
+    "composer.mode.local.model.custom;let selected=manualSelection?select(`gpt-5.6-sol`,`high`):null;",
+    "render({onSelectDefault:0===Ue.length?void 0:()=>{let e=fallback();return null!=e&&select(e.model,e.reasoningEffort,null,{persistAsDefault:!0}),e}});",
+    "return{powerSelections:Ue,fallback:fallback(),reset:fallback(Ue),selected}}",
     "function Next(){}",
   ].join("");
 }
 
+// Current next-turn settings hook: one selection object is handed to the shared
+// pending-selection writer with its write callback and write mode.
 function existingChatStateFixture(stateName = "q8a") {
   return [
-    `function ${stateName}(e,t,n){`,
-    'let store=e,host={authMethod:t??"chatgpt"},isChatGptAuth=host?.authMethod==="chatgpt",',
-    'target=n??["conversation","thread"],hasManagedNewThreadSettings=!1,',
-    "setModelAndReasoningEffortForNextTurn=()=>true,",
+    `function ${stateName}(e,t,n,memo=[]){`,
+    'let C={c:()=>memo},slot=(0,C.c)(2),store=e,host={authMethod:t??"chatgpt"},H={t:e=>e},hostAuth=H.t(host),authMethod=hostAuth?.authMethod??null,isChatGptAuth="chatgpt"===authMethod,',
+    'target=n??["conversation","thread"],',
     'error=Error("No conversation available for next-turn model update"),',
-    "de=async(t,n,r)=>{let i=target,o={model:t,reasoningEffort:n,serviceTier:r?.threadSettings.serviceTier};",
-    "void 0!==o.serviceTier&&store.set(I.pu,{conversationId:i},null),",
-    "store.set(I.EX,i,o),await (async()=>!0)().finally(()=>{store.get(I.EX,i)===o&&store.set(I.EX,i,null)});return o};",
-    "return{hasManagedNewThreadSettings:hasManagedNewThreadSettings,",
-    "setModelAndReasoningEffortForNextTurn:setModelAndReasoningEffortForNextTurn,",
+    'write=async e=>{if(e.model==="reject")throw error;return e.model!=="fail"},',
+    'de;slot[0]!==store?(de=async function(t,n,r){let persisted=r?.persistAsDefault,x={model:t,reasoningEffort:n,persistAsDefault:persisted,onThreadModelApplied:r?.onThreadModelApplied,serviceTier:null==r?.serviceTier?function(e){return e?.serviceTier}(r):r.serviceTier},result=I.enqueueSelection(store,target,x,()=>write(x),null!=r?.threadSettings?"immediate":"debounced").catch(()=>!1);await result;return x},slot[0]=store,slot[1]=de):de=slot[1];',
+    'return{modelSettings:null,async setModelAndReasoningEffortForNextTurn(e,t){let r={model:e,reasoningEffort:t};await I.enqueueSelection(store,target,r,()=>write(r),"immediate")},',
     "setModelAndReasoningEffort:de,error}}",
     "function Next(){}",
   ].join("");
+}
+
+// Current pending-selection module: every immediate or debounced write runs
+// through one scoped writer that clears the in-flight and optimistic slots.
+function queuedWriterModule() {
+  return [
+    'let o="pending",i="inflight",F={T:(_c,f)=>f,D9:()=>{let r;return{promise:new Promise(e=>{r=e}),resolve:e=>r(e)}}},',
+    "d=F.T(null,(e,{scope:t})=>{let n=null;async function a({selection:e,result:n,target:r,write:l}){e?.speedChange?.resolve(n.promise.catch(()=>!1)),t.set(i,r,e);",
+    "try{return await l()}finally{t.get(i,r)===e&&t.set(i,r,null),t.get(o,r)===e&&t.set(o,r,null)}}",
+    "return(e,i)=>{let s=n;n=null,t.set(o,e.target,e.selection),null!=s&&s.result.resolve(!1),i?e.result.resolve(a(e)):(n=e,Promise.resolve().then(()=>{let e=n;n=null,null!=e&&e.result.resolve(a(e).catch(()=>!1))}))}});",
+    'n.d(t,{pendingAtom:()=>o,inflightAtom:()=>i,enqueueSelection:()=>function(e,t,n,r,a="debounced"){let o=F.D9();return e.get(d,JSON.stringify(t))({result:o,selection:n,target:t,write:r},"immediate"===a),o.promise}})',
+  ].join("");
+}
+
+function queuedWriterFixture(module = queuedWriterModule()) {
+  return rspackChunk({ Aaaa: "let o=1;n.d(t,{o:()=>o})", Eklu: module });
+}
+
+// Store with scoped dispatcher families, as the bundled atom store provides.
+function pendingSelectionStore() {
+  const states = new Map();
+  const dispatchers = new Map();
+  const store = {
+    get(atom, target) {
+      if (typeof atom === "function") {
+        if (!dispatchers.has(target)) dispatchers.set(target, atom(null, { scope: store }));
+        return dispatchers.get(target);
+      }
+      return states.get(`${atom}:${JSON.stringify(target)}`);
+    },
+    set(atom, target, value) {
+      states.set(`${atom}:${JSON.stringify(target)}`, value);
+    },
+  };
+  return store;
 }
 
 function evaluate(source, expression, globals = {}) {
@@ -454,48 +451,6 @@ test("catalog patch fails closed on drift, duplicate, and partial states", () =>
   }
 });
 
-test("slider minimum makes two entries a slider while one stays fixed", () => {
-  const presets = context([
-    { model: "gpt-6-astra", effort: "medium", default: true },
-    { model: "gpt-5.6-sol", effort: "high" },
-    { model: "model-low", effort: "low" },
-    { model: "model-none", effort: "none" },
-    { model: "model-max", effort: "max" },
-  ]);
-  const source = sliderFixture();
-  assert.equal(sliderPatchContract(source), "current");
-  assert.equal(sliderAssetMatch(source, "fixture.js", presets), true);
-  const patched = applySliderMinimumPatch(source, presets);
-  assert.equal(sliderPatchContract(patched), "applied");
-  assert.equal((patched.match(new RegExp(SLIDER_PATCH_MARKER, "g")) ?? []).length, 1);
-  assert.equal((patched.match(new RegExp(LOCAL_DEFAULT_PATCH_MARKER, "g")) ?? []).length, 0);
-  assert.equal(applySliderMinimumPatch(patched, presets), patched);
-  const configured = [
-    { id: "gpt-6-astra:medium" },
-    { id: "gpt-5.6-sol:high" },
-    { id: "model-low:low" },
-    { id: "model-none:none" },
-    { id: "model-max:max" },
-  ];
-  assert.deepEqual(plain(evaluate(patched, "Wkr(input)", { input: configured.slice(0, 1) })), []);
-  assert.deepEqual(
-    plain(evaluate(patched, "Wkr(input)", { input: configured.slice(0, 2) })),
-    configured.slice(0, 2),
-  );
-  assert.deepEqual(
-    plain(evaluate(patched, "Wkr(input)", { input: configured })),
-    configured,
-  );
-  assert.deepEqual(
-    plain(
-      evaluate(patched, "Wkr(input)", {
-        input: [{ id: "server-a:low" }, { id: "server-b:high" }],
-      }),
-    ),
-    [],
-  );
-});
-
 test("upstream Default option uses configured presets while version options keep their models", () => {
   const presets = context([
     { model: "gpt-6-astra", effort: "medium", default: true },
@@ -535,7 +490,7 @@ test("upstream Default-selection compatibility audit fails closed on missing and
       "s=e?.sliderSettings?.length?e.sliderSettings:d(i,t)",
       "s=[...d(i,t),...e?.sliderSettings??[]]",
     ),
-    module.replace("{...c(e,i,s),isDefault:!0}", "{...c(e,i,d(i,t)),isDefault:!0}"),
+    module.replace("?c(e,i,s):void 0", "?c(e,i,d(i,t)):void 0"),
     module.replace("powerSettings:n}}", "powerSettings:r}}"),
   ]) {
     const source = defaultOptionBuilderFixture(drifted);
@@ -544,175 +499,6 @@ test("upstream Default-selection compatibility audit fails closed on missing and
   }
   // Without the rspack module registry the builder cannot be scoped.
   assert.equal(upstreamDefaultSelectionContract(module), "drifted");
-});
-
-test("upstream reset effect is reset-context scoped and selects the resolved fallback pair", () => {
-  const presets = context([{ model: "gpt-6-astra", effort: "medium", default: true }]);
-  const source = upstreamResetEffectFixture();
-  assert.equal(upstreamResetEffectContract(source), "current");
-  assert.equal(upstreamResetEffectAssetMatch(source, "fixture.js", presets), true);
-  const memoizedSource = upstreamResetEffectFixture("MemoizedResetPowerPicker", true);
-  assert.equal(upstreamResetEffectContract(memoizedSource), "current");
-  assert.equal(upstreamResetEffectAssetMatch(memoizedSource, "fixture.js", presets), true);
-
-  const hooks = { refs: [] };
-  const selections = [];
-  const render = (resetContextKey) => {
-    const effects = [];
-    let refIndex = 0;
-    const React = {
-      useEffect(effect) {
-        effects.push(effect);
-      },
-      useEffectEvent(callback) {
-        return callback;
-      },
-      useRef(value) {
-        const index = refIndex++;
-        hooks.refs[index] ??= { current: value };
-        return hooks.refs[index];
-      },
-    };
-    evaluate(source, "ResetPowerPicker(input)", {
-      React,
-      input: {
-        canRenderPowerPickerSurface: true,
-        fallbackPowerSelection: { id: "gpt-6-astra:medium", model: "gpt-6-astra", reasoningEffort: "medium" },
-        isModelSettingsLoading: false,
-        menuView: "simple",
-        onReset: (selection) => selections.push(plain(selection)),
-        powerSelectionsWithXHigh: [{ id: "gpt-6-astra:medium" }],
-        resetContextKey,
-        selectedPowerSelectionWithXHigh: null,
-        showXHighInSimplePicker: false,
-      },
-      Picker: {
-        resolveFallback: ({ fallbackPowerSelection }) => fallbackPowerSelection,
-      },
-    });
-    for (const effect of effects) effect();
-  };
-
-  render(JSON.stringify([null, "local", "/repo"]));
-  assert.equal(selections.length, 1, "initial draft resets to the resolved fallback");
-  render(JSON.stringify([null, "local", "/repo"]));
-  assert.equal(selections.length, 1, "the same draft context resets only once");
-  render(JSON.stringify(["created", "local", "/repo"]));
-  assert.equal(selections.length, 2, "the created conversation has its own reset context");
-  render(JSON.stringify([null, "local", "/repo"]));
-  assert.equal(selections.length, 3, "the next draft resets to the resolved fallback");
-  assert.deepEqual(selections, [
-    { id: "gpt-6-astra:medium", model: "gpt-6-astra", reasoningEffort: "medium" },
-    { id: "gpt-6-astra:medium", model: "gpt-6-astra", reasoningEffort: "medium" },
-    { id: "gpt-6-astra:medium", model: "gpt-6-astra", reasoningEffort: "medium" },
-  ]);
-});
-
-test("upstream reset-effect compatibility audit fails closed on missing, ambiguous, and partial drift", () => {
-  const presets = context([{ model: "gpt-6-astra", effort: "medium", default: true }]);
-  const fixture = upstreamResetEffectFixture();
-  const memoizedFixture = upstreamResetEffectFixture("MemoizedResetPowerPicker", true);
-  for (const source of [
-    "function unrelated(){}",
-    fixture + upstreamResetEffectFixture("DuplicateResetPowerPicker"),
-    fixture.replace("resetContextKey:c,", "resetKey:c,"),
-    fixture.replace("`${c}:${x}`", "`${x}`"),
-    fixture.replace("o(y)", "o(e)"),
-    fixture.replace('C=!u&&h&&"simple"===a', "C=!1"),
-    fixture.replace('C=!u&&h&&"simple"===a', "C=globalThis.unrelated"),
-    fixture.replace(
-      'C=!u&&h&&"simple"===a,w;',
-      'C=!u&&h&&"simple"===a;C=!1;let w;',
-    ),
-    fixture.replace(
-      'C=!u&&h&&"simple"===a,w;',
-      'C=!u&&h&&"simple"===a;C=globalThis.unrelated;let w;',
-    ),
-    fixture.replace(
-      'C=!u&&h&&"simple"===a,w;',
-      'C=!u&&h&&"simple"===a;[C]=[!1];let w;',
-    ),
-    fixture.replace(
-      'C=!u&&h&&"simple"===a,w;',
-      'C=!u&&h&&"simple"===a;({C}={C:!1});let w;',
-    ),
-    fixture.replace(
-      'C=!u&&h&&"simple"===a,w;',
-      'C=!u&&h&&"simple"===a;for(C of [!1]);let w;',
-    ),
-    fixture.replace(
-      'C=!u&&h&&"simple"===a,w;',
-      'C=!u&&h&&"simple"===a;C/*comment*/=!1;let w;',
-    ),
-    fixture.replace(
-      'C=!u&&h&&"simple"===a,w;',
-      'C=!u&&h&&"simple"===a;\\u0043=!1;let w;',
-    ),
-    fixture.replace(
-      'C=!u&&h&&"simple"===a,w;',
-      'C=!u&&h&&"simple"===a,Q=!u&&h&&"simple"===a,w;',
-    ),
-    fixture.replace(
-      "return(0,React.useEffect)(E,D),s}",
-      "return(0,React.useEffect)(E,D),C=!1,s}",
-    ),
-    fixture.replace("(0,React.useEffect)(E,D)", "E()"),
-    memoizedFixture.replace("cache[0]=C", "cache[0]=C=!1"),
-    memoizedFixture.replace("cache[2]=C", "cache[2]=C=!1"),
-    memoizedFixture.replace("cache[0]=C", "cache[0]=C++"),
-    memoizedFixture.replace("cache[2]=C", "cache[2]=C++"),
-    memoizedFixture.replace("cache[0]=C", "cache[0]=C+=1"),
-    memoizedFixture.replace("cache[2]=C", "cache[2]=C+=1"),
-    ...["cache[0]=C", "cache[2]=C"].flatMap((anchor) =>
-      ["\r", " ", " "].map((terminator) =>
-        memoizedFixture.replace(anchor, `${anchor}//comment${terminator}=!1`)
-      )
-    ),
-    ...[
-      ["cache[0]!==C", "cache[0]!==C"],
-      ["cache[0]=C", "cache[0]=C"],
-      ["cache[2]!==C", "cache[2]!==C"],
-      ["cache[2]=C", "cache[2]=C"],
-    ].flatMap(([anchor, read]) => [
-      `${read}//comment\r=!1`,
-      `${read}//comment =!1`,
-      `${read}//comment =!1`,
-      `${read}//comment\n=!1`,
-      `${read}/*comment*/=!1`,
-      `${read} =!1`,
-      `${read}||=!1`,
-      `${read}??=!1`,
-      `${read}&&=!1`,
-    ].map((replacement) => memoizedFixture.replace(anchor, replacement)))
-      .filter((source) => {
-        try {
-          new Function(source);
-          return true;
-        } catch {
-          return false;
-        }
-      }),
-  ]) {
-    assert.doesNotThrow(() => new Function(source));
-    assert.equal(upstreamResetEffectContract(source), "drifted");
-    assert.equal(upstreamResetEffectAssetMatch(source, "fixture.js", presets), false);
-  }
-});
-
-test("slider patch fails closed on drift, duplicate, and partial states", () => {
-  const presets = context([{ model: "gpt-6-astra", effort: "medium", default: true }]);
-  for (const source of [
-    "function unrelated(){}",
-    sliderFixture("One") + sliderFixture("Two"),
-    sliderFixture().replace("{", `{/*${SLIDER_PATCH_MARKER}*/`),
-    sliderFixture().replace("powerSelectionsWithXHigh.length>=3", "powerSelectionsWithXHigh.length>=2"),
-  ]) {
-    const { result, warnings } = withCapturedWarnings(() =>
-      applySliderMinimumPatch(source, presets),
-    );
-    assert.equal(result, source);
-    assert.equal(warnings.length, 1);
-  }
 });
 
 test("local composer uses configured pairs and lowers only its config threshold", () => {
@@ -774,16 +560,14 @@ test("local composer uses configured pairs and lowers only its config threshold"
       { model: "gpt-5.6-sol", reasoning_effort: "high" },
     ]],
   };
-  for (const removeXHigh of [false, true]) {
-    assert.deepEqual(
-      plain(evaluate(
-        patchedResolver,
-        "LocalPower(available,{sliderModelsConfig:config,removeXHigh}).map(({id})=>id)",
-        { ...resolverGlobals, available, config: twoPairConfig, removeXHigh },
-      )),
-      removeXHigh ? ["gpt-5.6-sol:high"] : ["gpt-5.6-sol:xhigh", "gpt-5.6-sol:high"],
-    );
-  }
+  assert.deepEqual(
+    plain(evaluate(
+      patchedResolver,
+      "LocalPower(available,{sliderModelsConfig:config}).map(({id})=>id)",
+      { ...resolverGlobals, available, config: twoPairConfig },
+    )),
+    ["gpt-5.6-sol:xhigh", "gpt-5.6-sol:high"],
+  );
   assert.deepEqual(
     plain(evaluate(patchedResolver, "LocalPower([],{sliderModelsConfig:config})", {
       ...resolverGlobals, config: twoPairConfig,
@@ -843,6 +627,7 @@ test("local composer uses configured pairs and lowers only its config threshold"
       serverConfig,
       Wqr: ({ isDefault }) => isDefault === true,
       Picker: {
+        // Direct module-member call, as the current bundle emits it.
         zae: (selections, id) =>
           selections.find((selection) => selection.id === id) ?? selections[0],
       },
@@ -865,7 +650,7 @@ test("local composer uses configured pairs and lowers only its config threshold"
     const result = plain(
       evaluate(
         patchedComposer,
-        "LocalComposer(available,serverConfig,conversationId,manualSelection)",
+        "LocalComposer({available,serverConfig,conversationId,manualSelection})",
         globals,
       ),
     );
@@ -1014,67 +799,141 @@ test("existing chats retain configured optimistic selections until another selec
   assert.equal(applyExistingChatOptimisticPatch(patched, presets), patched);
   assert.equal(
     (patched.match(new RegExp(EXISTING_CHAT_OPTIMISTIC_MARKER, "g")) ?? []).length,
-    2,
+    1,
   );
-
-  const state = new Map();
-  const key = (_atom, target) => JSON.stringify(target);
-  const store = {
-    get(atom, target) {
-      return state.get(`${atom}:${key(atom, target)}`);
-    },
-    set(atom, target, value) {
-      state.set(`${atom}:${key(atom, target)}`, value);
-    },
-  };
-  const globals = {
-    I: { EX: "pending", pu: "service-tier" },
-    store,
-  };
-  const configured = await evaluate(
-    patched,
-    "q8a(store).setModelAndReasoningEffort('gpt-5.6-sol','xhigh')",
-    { ...globals },
-  );
+  const queuedDescriptor = require("./patch.js").descriptors.find(({ id }) =>
+    id.endsWith("queued-optimistic-selection"));
+  const I = rspackModuleExports(queuedDescriptor.apply(queuedWriterFixture(), presets), "Eklu");
   const target = ["conversation", "thread"];
-  assert.strictEqual(store.get("pending", target), configured);
+  const run = (expression, store) => evaluate(patched, expression, { I, store });
 
-  const translatedConfigured = await evaluate(
-    patched,
-    "q8a(store).setModelAndReasoningEffort('gpt-5.6-sol','standard')",
-    { ...globals },
-  );
+  for (const threadSettings of ["{threadSettings:{}}", "{}"]) {
+    const store = pendingSelectionStore();
+    const configured = await run(
+      `q8a(store).setModelAndReasoningEffort('gpt-5.6-sol','xhigh',${threadSettings})`, store);
+    assert.equal(configured.codexLinuxKeepOptimisticSelection, true);
+    assert.strictEqual(store.get(I.pendingAtom, target), configured);
+    assert.equal(store.get(I.inflightAtom, target), null);
+  }
+
+  const store = pendingSelectionStore();
+  const translatedConfigured = await run(
+    "q8a(store).setModelAndReasoningEffort('gpt-5.6-sol','standard',{threadSettings:{}})", store);
   assert.equal(translatedConfigured.codexLinuxKeepOptimisticSelection, true);
 
-  const nonChatGptConfigured = await evaluate(
-    patched,
-    "q8a(store,'api-key').setModelAndReasoningEffort('gpt-5.6-sol','xhigh')",
-    { ...globals },
-  );
+  const nonChatGptConfigured = await run(
+    "q8a(store,'api-key').setModelAndReasoningEffort('gpt-5.6-sol','xhigh',{threadSettings:{}})", store);
   assert.equal(nonChatGptConfigured.codexLinuxKeepOptimisticSelection, false);
+  assert.equal(store.get(I.pendingAtom, target), null);
 
-  const newThreadConfigured = await evaluate(
-    patched,
-    "q8a(store,undefined,['default','local','/repo']).setModelAndReasoningEffort('gpt-5.6-sol','xhigh')",
-    { ...globals },
-  );
+  const newThreadConfigured = await run(
+    "q8a(store,undefined,['default','local','/repo']).setModelAndReasoningEffort('gpt-5.6-sol','xhigh',{threadSettings:{}})",
+    store);
   assert.equal(newThreadConfigured.codexLinuxKeepOptimisticSelection, false);
 
-  const manual = await evaluate(
-    patched,
-    "q8a(store).setModelAndReasoningEffort('gpt-6-astra','standard')",
-    { ...globals },
-  );
+  const rerender = evaluate(patched, "q8a", { I });
+  const memo = [];
+  const previous = rerender(store, "chatgpt", target, memo).setModelAndReasoningEffort;
+  assert.equal(rerender(store, "chatgpt", target, memo).setModelAndReasoningEffort, previous);
+  const refreshed = rerender(store, "api-key", target, memo).setModelAndReasoningEffort;
+  assert.notEqual(refreshed, previous);
+  assert.equal((await refreshed("gpt-5.6-sol", "xhigh", { threadSettings: {} })).codexLinuxKeepOptimisticSelection, false);
+  assert.equal(store.get(I.pendingAtom, target), null);
+
+  const manual = await run(
+    "q8a(store).setModelAndReasoningEffort('gpt-6-astra','standard',{threadSettings:{}})", store);
   assert.equal(manual.codexLinuxKeepOptimisticSelection, false);
-  assert.equal(store.get("pending", target), null);
+  assert.equal(store.get(I.pendingAtom, target), null);
+
+  for (const failing of ["fail", "reject"]) {
+    const failed = pendingSelectionStore();
+    await run(`q8a(store).setModelAndReasoningEffort('${failing}','xhigh',{threadSettings:{}})`, failed);
+    assert.equal(failed.get(I.pendingAtom, target), null);
+  }
+});
+
+test("queued writes retain only successful preset selections and clear the active slot", async () => {
+  const descriptor = require("./patch.js").descriptors.find(({ id }) =>
+    id.endsWith("queued-optimistic-selection"));
+  const presets = context([{ model: "gpt-5.6-sol", effort: "medium", default: true }]);
+  const source = queuedWriterFixture();
+  assert.ok(descriptor.assetNeedles.every((needle) => source.includes(needle)));
+  const patched = descriptor.apply(source, presets);
+  assert.notEqual(patched, source);
+  assert.equal(descriptor.apply(patched, presets), patched);
+  assert.equal(javascriptSourceParses(patched), true);
+  assert.equal(descriptor.apply(source, { feature: { manifest: { presets: [] }, settings: {} } }), source);
+  const I = rspackModuleExports(patched, "Eklu");
+  for (const mode of ["immediate", "debounced"]) {
+    for (const [keep, write, succeeded, replaced] of [
+      [true, async () => true, true, false],
+      [true, async () => false, false, false],
+      [true, async () => { throw Error("offline"); }, false, false],
+      [false, async () => true, true, false],
+      [true, async () => true, true, true],
+    ]) {
+      const store = pendingSelectionStore();
+      const selection = { codexLinuxKeepOptimisticSelection: keep };
+      const next = { newer: true };
+      const written = await I.enqueueSelection(store, "test", selection, async () => {
+        assert.strictEqual(store.get(I.inflightAtom, "test"), selection);
+        if (replaced) store.set(I.pendingAtom, "test", next);
+        return write();
+      }, mode).catch(() => false);
+      assert.equal(written, succeeded, `${mode} ${keep} ${succeeded}`);
+      assert.equal(store.get(I.inflightAtom, "test"), null);
+      assert.equal(store.get(I.pendingAtom, "test"), replaced ? next : keep && succeeded ? selection : null);
+    }
+  }
+
+  const marker = "/*codex-linux-model-picker-default-presets-queued-optimistic-cleanup*/";
+  const module = queuedWriterModule();
+  for (const drifted of [
+    source + source,
+    queuedWriterFixture(module + ";" + module),
+    queuedWriterFixture(module.replace("t.set(o,e.target,e.selection)", "t.set(i,e.target,e.selection)")),
+    queuedWriterFixture(module.replace("t.get(o,r)===e&&t.set(o,r,null)", "t.get(i,r)===e&&t.set(i,r,null)")),
+    queuedWriterFixture(module.replace('"immediate"===a)', "!0)")),
+    queuedWriterFixture(module.replace("return await l()", "return await o()")),
+    queuedWriterFixture(module.replace("t.set(i,r,e);try", "u.set(i,r,e);try")),
+    module,
+    source + marker,
+    patched + marker,
+    patched.replace("codexLinuxKeepOptimisticSelection!==", "codexLinuxKeepOptimisticSelection==="),
+    patched.replace("let codexLinuxWritten=!1;", ""),
+  ]) {
+    const { result, warnings } = withCapturedWarnings(() => descriptor.apply(drifted, presets));
+    assert.equal(result, drifted);
+    assert.equal(warnings.length, 1);
+  }
 });
 
 test("existing-chat patch fails closed on drift, duplicate, and partial states", () => {
   const presets = context([{ model: "gpt-5.6-sol", effort: "medium", default: true }]);
+  const patched = applyExistingChatOptimisticPatch(existingChatStateFixture(), presets);
+  assert.equal(existingChatOptimisticContract(patched), "applied");
+  const indirect = existingChatStateFixture().replaceAll("I.enqueueSelection(", "(0,I.enqueueSelection)(")
+    .replace("hostAuth=H.t(host)", "hostAuth=(0,H.t)(host)");
+  assert.equal(existingChatOptimisticContract(indirect), "current");
+  assert.equal(existingChatOptimisticContract(applyExistingChatOptimisticPatch(indirect, presets)), "applied");
   for (const source of [
     "function unrelated(){}",
     existingChatStateFixture("qOne") + existingChatStateFixture("qTwo"),
+    existingChatStateFixture().replace("I.enqueueSelection(store,target,x,", "I.enqueueSelection(store,target,y,"),
+    existingChatStateFixture().replace("()=>write(x)", "()=>write(y)"),
+    existingChatStateFixture().replace('"immediate":"debounced").catch', '"immediate").catch'),
+    existingChatStateFixture().replace("authMethod=hostAuth?.authMethod??null,", "authMethod=host.authMethod,"),
+    existingChatStateFixture().replace("hostAuth=H.t(host),", "hostAuth=host,"),
+    existingChatStateFixture().replace("persistAsDefault:persisted,onThreadModelApplied:", "persistAsDefault:persisted,threadApplied:"),
+    existingChatStateFixture().replace("slot[0]!==store", "slot[2]!==store"),
+    existingChatStateFixture().replace("slot[0]=store", "slot[0]=host"),
     `${EXISTING_CHAT_OPTIMISTIC_MARKER};${existingChatStateFixture()}`,
+    patched.replace("(0,C.c)(3)", "(0,C.c)(2)"),
+    patched.replace("||slot[2]!==isChatGptAuth", ""),
+    patched.replace(",slot[2]=isChatGptAuth", ""),
+    patched.replace("slot[2]!==isChatGptAuth", "slot[2]!==host"),
+    patched.replace("slot[2]=isChatGptAuth", "slot[2]=host"),
+    patched.replace('target[0]==="conversation"', 'target[0]==="default"'),
   ]) {
     const { result, warnings } = withCapturedWarnings(() =>
       applyExistingChatOptimisticPatch(source, presets),
@@ -1095,12 +954,13 @@ test("local composer patches fail closed on drift, duplicate, and partial states
       fixture("One") + fixture("Two"),
       `${marker};${fixture()}`,
       ...(apply === applyLocalComposerResolverPatch ? [
-        fixture().replace("removeXHigh:", "changed:"),
+        fixture().replace("of n.presets){", "of n.groups){"),
         fixture().replace("if(o.length>=3)return o", "if(o.length>=4)return o"),
-      ] : [fixture().replace(
-        "[conversationId,hostId,host.cwd]",
-        "[conversationId,host.hostId,host.cwd]",
-      )]),
+      ] : [
+        fixture().replace("onSelectDefault:", "onPickDefault:"),
+        fixture().replace("return Picker.zae(e,", "return Picker.zae(e,e)||Picker.zae(e,"),
+        fixture().replace("sliderModelsConfig:hosted?hostedConfig:serverConfig", "sliderModelsConfig:serverConfig"),
+      ]),
     ]) {
       const { result, warnings } = withCapturedWarnings(() => apply(source, presets));
       assert.equal(result, source);
@@ -1109,11 +969,11 @@ test("local composer patches fail closed on drift, duplicate, and partial states
   }
 
   const driftedComposer = localComposerFixture().replace(
-    /let reset=\(0,Picker\.zae\)\([^;]+;/u,
-    "let reset=null;",
+    /function fallback\(e=Ue\)\{return Picker\.zae\([^}]+\}/u,
+    "function fallback(e=Ue){return e[0]}",
   );
   const decoy =
-    "function Decoy(y,z){let x=(0,Picker.zae)(y,null==z?void 0:`${z.model}:${z.defaultReasoningEffort}`);return x}";
+    "function Decoy(y,z){return Picker.zae(y,null==z?void 0:`${z.model}:${z.defaultReasoningEffort}`)}";
   const driftedWithDecoy = driftedComposer + decoy;
   const { result, warnings } = withCapturedWarnings(() =>
     applyLocalComposerConfigPatch(driftedWithDecoy, presets),
@@ -1137,8 +997,9 @@ test("empty manifest is a runtime passthrough used for compatibility auditing", 
     versionOptions: upstream.versionOptions,
     workspaceModelPolicy: upstream.workspaceModelPolicy,
   });
-  assert.equal(applySliderMinimumPatch(sliderFixture(), passthrough), sliderFixture());
-  assert.equal(sliderAssetMatch(sliderFixture(), "fixture.js", passthrough), false);
+  for (const descriptor of require("./patch.js").descriptors.filter(({ id }) => id !== "model-picker-default-presets-catalog")) {
+    assert.equal(descriptor.enabled(passthrough), false, descriptor.id);
+  }
 });
 
 test("feature descriptors load alone and alongside ui-tweaks", () => {
@@ -1168,14 +1029,14 @@ test("feature descriptors load alone and alongside ui-tweaks", () => {
       featuresRoot: root,
       featuresConfigPath: configPath,
     });
-    assert.equal(alone.length, 7);
+    assert.equal(alone.length, 6);
     assert.ok(alone.every(({ featureId }) => featureId === "model-picker-default-presets"));
     const [scenario] = require("./feature.json").officialBundleAuditScenarios;
     writeConfig(["model-picker-default-presets"], scenario.settings.presets);
     assert.equal(loadLinuxFeaturePatchDescriptors({
       featuresRoot: root,
       featuresConfigPath: configPath,
-    }).length, 7);
+    }).length, 6);
     writeConfig(["model-picker-default-presets", "ui-tweaks"]);
     const together = loadLinuxFeaturePatchDescriptors({
       featuresRoot: root,
@@ -1225,9 +1086,9 @@ test("official rspack webview chunks satisfy every descriptor contract", {
   const passthrough = { feature: { manifest: { presets: [] }, settings: {} } };
   const mutatingDescriptorIds = new Set([
     "model-picker-default-presets-catalog",
-    "model-picker-default-presets-slider-minimum",
     "model-picker-default-presets-local-composer-resolver",
     "model-picker-default-presets-existing-chat-optimistic-selection",
+    "model-picker-default-presets-queued-optimistic-selection",
     "model-picker-default-presets-local-composer-config",
   ]);
   const allNeedles = [...new Set(descriptors.flatMap(({ assetNeedles }) => assetNeedles))];
@@ -1278,11 +1139,12 @@ test("official rspack webview chunks satisfy every descriptor contract", {
   }
   // Asset counts and filenames drift as upstream adds or removes composer
   // surfaces. Every current semantic target must still be patched, while the
-  // two compatibility-audit descriptors must leave their targets unchanged.
-  // The reset-effect audit still holds on the slider-patched picker.
-  const resetDescriptor = descriptors.find(({ id }) => id.endsWith("upstream-reset-effect"));
-  assert.equal(
-    [...patched.values()].filter((source) => resetDescriptor.assetMatch(source, "", configured)).length,
-    1,
-  );
+  // Default-selection compatibility audit must leave its target unchanged.
+  const marked = [...patched.values()].filter((source) => source.includes(EXISTING_CHAT_OPTIMISTIC_MARKER));
+  const queued = [...patched.values()].filter((source) =>
+    source.includes("/*codex-linux-model-picker-default-presets-queued-optimistic-cleanup*/"));
+  // The hook and the shared writer module may live in different chunks; both
+  // halves of the existing-chat contract must be present in the official app.
+  assert.ok(marked.length > 0, "no existing-chat selection was marked");
+  assert.ok(queued.length > 0, "no pending-selection writer was patched");
 });

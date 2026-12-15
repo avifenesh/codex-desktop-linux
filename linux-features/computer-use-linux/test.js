@@ -85,6 +85,9 @@ test("staging extends the hidden unified plugin and invalidates the browser-only
   fs.mkdirSync(path.join(target, ".codex-plugin"));
   fs.writeFileSync(path.join(target, ".codex-plugin/plugin.json"), JSON.stringify({ name: "unified-computer-use", version: "26.908.31748", mcpServers: "./.mcp.json" }));
   fs.writeFileSync(path.join(target, ".mcp.json"), JSON.stringify({ mcpServers: { cua_repl: { command: "node", args: [], enabled: false } } }));
+  const banner = path.join(installDir, "resources/cua_node/lib/node_modules/@oai/cua-repl/instructions/banner.js");
+  fs.mkdirSync(path.dirname(banner), { recursive: true });
+  fs.writeFileSync(banner, 'await import("@oai/cua/tinyskyAlt");\n');
   const backend = path.join(workspace, "backend");
   fs.writeFileSync(backend, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   const env = { ...process.env, SCRIPT_DIR: path.resolve(__dirname, "../.."), INSTALL_DIR: installDir,
@@ -107,6 +110,15 @@ test("staging extends the hidden unified plugin and invalidates the browser-only
     assert.equal(fs.existsSync(path.join(target, "scripts/native-service.mjs")), false);
   }
   fs.writeFileSync(mcpPath, originalMcp);
+  for (const changedBanner of ['await import("@oai/cua/new-setup");\n', 'await import("@oai/cua/tinyskyAlt");\nsetup();\n', null]) {
+    if (changedBanner === null) fs.rmSync(banner);
+    else fs.writeFileSync(banner, changedBanner);
+    assert.throws(stage, /unified.*contract/i);
+    assert.equal(fs.readFileSync(path.join(target, ".codex-plugin/plugin.json"), "utf8"), originalManifest);
+    assert.equal(fs.readFileSync(marketplacePath, "utf8"), marketplace);
+    assert.equal(fs.existsSync(path.join(target, "scripts/native-client.mjs")), false);
+  }
+  fs.writeFileSync(banner, 'await import("@oai/cua/tinyskyAlt");\n');
   stage();
   assert.ok(fs.existsSync(path.join(target, "bin/codex-computer-use-indicator")));
   const version = JSON.parse(fs.readFileSync(path.join(target, ".codex-plugin/plugin.json"))).version;
@@ -184,7 +196,7 @@ test("malformed, duplicate, and mixed host-platform contracts are rejected byte-
   }
 });
 
-const nativeRegistration = '{...n.nc.computerUse,autoInstallOptOutKey:(0,n.sc)(n.nc.computerUse.name),isAvailable:({features:e,platform:t})=>("darwin"===t||"win32"===t)&&e.computerUse}';
+const nativeRegistration = '{...n.nc.computerUse,autoInstallOptOutKey:n.sc(n.nc.computerUse.name),isAvailable:({features:e,platform:t})=>("darwin"===t||"win32"===t)&&e.computerUse}';
 const registrationFixture = `var kd=[${nativeRegistration}];`;
 
 function evaluateNativeRegistration(source) {
@@ -225,9 +237,9 @@ test("native registration matching follows renamed aliases and preserves unrelat
 for (const [name, fixture] of [
   ["duplicate native registration", registrationFixture.replace(nativeRegistration, `${nativeRegistration},${nativeRegistration}`)],
   ["mixed patched and original registration", registrationFixture + applyLinuxComputerUsePluginGatePatch(registrationFixture)],
-  ["wrong opt-out reference", registrationFixture.replace("(0,n.sc)(n.nc.computerUse.name)", "(0,n.sc)(n.nc.browser.name)")],
+  ["wrong opt-out reference", registrationFixture.replace("n.sc(n.nc.computerUse.name)", "n.sc(n.nc.browser.name)")],
   ["unsupported gate", registrationFixture.replace('("darwin"===t||"win32"===t)&&e.computerUse', '"darwin"===t||e.computerUse')],
-  ["retired direct opt-out call", registrationFixture.replace("(0,n.sc)(", "n.sc(")],
+  ["retired indirect opt-out call", registrationFixture.replace("n.sc(", "(0,n.sc)(")],
 ]) {
   test(`native plugin patch rejects ${name}`, () => {
     assert.notEqual(fixture, registrationFixture);
@@ -302,15 +314,16 @@ test("anchor-free desktop feature gate reports enabled-feature drift", () => {
   assert.equal(enabledFeatureFailuresFromReport(report).length, 1);
 });
 
-const cursorRegistration = 'class Overlay{constructor(e,t,r,n=!1){n||(!function(e,{addon:t,electronAppPath:r,platform:n=process.platform,resourcesPath:i=process.resourcesPath}={}){if("darwin"===n)try{(t??load({electronAppPath:r??app.getAppPath(),resourcesPath:i})).setRemoteHostedPIPContentComputerUseCursorLocationHandler(e)}catch{return!1}}(e=>{this.cursor=e}),!function(e,{addon:t,platform:n=process.platform}={}){if("darwin"===n)try{(t??load({})).setRemoteHostedPIPContentLayoutStateChangedHandler(e)}catch{return!1}}(e=>{this.layout=e}))}}globalThis.Overlay=Overlay;';
+const cursorAddonHelper = 'function addonCall({addon:e,electronAppPath:t,platform:r=process.platform,resourcesPath:n=process.resourcesPath},i){if("darwin"!==r)return!1;try{return i(e??load({electronAppPath:t??app.getAppPath(),resourcesPath:n}))}catch{return!1}}';
+const cursorRegistration = `${cursorAddonHelper}class Overlay{constructor(e,t,r,n=!1){n||(!function(e,t={}){addonCall(t,t=>t.setRemoteHostedPIPContentComputerUseCursorLocationHandler(e))}(e=>{this.cursor=e}),!function(e,t={}){addonCall(t,t=>t.setRemoteHostedPIPContentLayoutStateChangedHandler(e))}(e=>{this.layout=e}))}}globalThis.Overlay=Overlay;`;
 const cursorChunk = `exports.ids=[916],exports.modules={61071(e,t,r){"use strict";${cursorRegistration}}};`;
 
 test("avatar cursor bridge adds a Linux branch to the inline registration", () => {
   const patched = applyLinuxComputerUseAvatarCursorBridgePatch(cursorChunk);
   assert.notEqual(patched, cursorChunk);
   assert.ok(patched.startsWith("function codexLinuxComputerUseCursorComponent("));
-  assert.ok(patched.includes('{if("linux"===n)return codexLinuxRegisterComputerUseCursorHandler(e);if("darwin"===n)try{'));
-  assert.equal((patched.match(/"linux"===n/g) ?? []).length, 1, "only the cursor handler gains a Linux branch");
+  assert.ok(patched.includes('!function(e,t={}){if("linux"===(t.platform??process.platform))return codexLinuxRegisterComputerUseCursorHandler(e);addonCall(t,t=>t.setRemoteHostedPIPContentComputerUseCursorLocationHandler(e))}'));
+  assert.equal((patched.match(/"linux"===/g) ?? []).length, 1, "only the cursor handler gains a Linux branch");
   assert.doesNotThrow(() => new vm.Script(patched));
   assert.equal(applyLinuxComputerUseAvatarCursorBridgePatch(patched), patched);
   for (const platform of ["linux", "darwin"]) {
@@ -350,13 +363,16 @@ test("avatar cursor bridge skips anchor-free, changed, and partial chunks", (t) 
   const patched = applyLinuxComputerUseAvatarCursorBridgePatch(cursorChunk);
   for (const source of [
     'exports.ids=[87],exports.modules={1(e){e.exports=1}};',
-    cursorChunk.replace('if("darwin"===n)try{(t??load({electronAppPath', 'if("darwin"===n||"win32"===n)try{(t??load({electronAppPath'),
+    cursorChunk.replace('if("darwin"!==r)return!1;', 'if("darwin"!==r&&"win32"!==r)return!1;'),
+    cursorChunk.replace("addonCall(t,t=>t.setRemoteHostedPIPContentComputerUseCursorLocationHandler(e))", "if(\"darwin\"===process.platform)load({}).setRemoteHostedPIPContentComputerUseCursorLocationHandler(e)"),
     cursorChunk + cursorChunk,
     patched.slice(patched.indexOf("exports.ids=")),
     cursorChunk.replace("exports.ids=", "function codexLinuxRegisterComputerUseCursorHandler(){}exports.ids="),
   ]) {
     assert.equal(applyLinuxComputerUseAvatarCursorBridgePatch(source), source);
   }
-  assert.equal(warnings.length, 5);
+  assert.equal(warnings.length, 6);
   assert.match(warnings[0], /Could not find the Computer Use cursor handler marker/);
+  assert.match(warnings[1], /darwin-only Computer Use addon helper/);
+  assert.match(warnings[2], /Could not identify the Computer Use cursor registration function/);
 });

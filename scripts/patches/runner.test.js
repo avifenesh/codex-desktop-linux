@@ -104,8 +104,8 @@ test("the signed baseline owns approved quit completion and shell startup", {
     "gu",
   );
   const shellStartPattern = new RegExp(
-    `(?:let|const) ${identifier}=Date\\.now\\(\\),${identifier}=\\(0,` +
-      `${identifier}\\.${identifier}\\)\\(\\),${identifier}=${identifier}=>\\{` +
+    `(?:let|const) ${identifier}=Date\\.now\\(\\),${identifier}=` +
+      `${identifier}\\.${identifier}\\(\\),${identifier}=${identifier}=>\\{` +
       `${identifier}\\("shell environment hydrated"`,
     "gu",
   );
@@ -117,6 +117,86 @@ test("the signed baseline owns approved quit completion and shell startup", {
     shellStartMatches[0].index > readyMatches[0].index,
     "Shell-environment startup must follow awaited app readiness",
   );
+});
+
+test("the signed fork placement path no longer depends on retired sidebar rollouts", {
+  skip: process.env.CODEX_SIGNED_EXTRACTED_APP == null,
+}, () => {
+  const buildDir = path.join(process.env.CODEX_SIGNED_EXTRACTED_APP, ".vite", "build");
+  const chunks = fs.readdirSync(buildDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".js"))
+    .map((entry) => ({
+      name: entry.name,
+      source: fs.readFileSync(path.join(buildDir, entry.name), "utf8"),
+    }));
+  const retiredGates = [
+    "sidebarCustomSectionsEnabled",
+    "useAppServerCustomSections",
+    "codex-app-server-custom-sections",
+  ];
+  for (const gate of retiredGates) {
+    assert.equal(
+      chunks.some(({ source }) => source.includes(gate)),
+      false,
+      `Retired fork-placement gate returned: ${gate}`,
+    );
+  }
+
+  assert.equal(
+    chunks.some(({ source }) => source.includes("readPlacement:")),
+    false,
+    "Retired readPlacement fork contract returned",
+  );
+
+  const owners = chunks.filter(({ source }) =>
+    source.includes('"codex-sidebar-sort-mode-v1"') &&
+    source.includes('"flat-project-sidebar-preferences-v1"') &&
+    source.includes("preparePlacement:") &&
+    source.includes("Fork placement identity does not match its receiving owner") &&
+    source.includes('updateGlobalState("sidebar-project-thread-orders"'));
+  assert.equal(
+    owners.length,
+    1,
+    `Expected one current fork placement owner; found ${owners.map(({ name }) => name).join(", ") || "none"}`,
+  );
+  const [{ source }] = owners;
+  const identifier = "[A-Za-z_$][\\w$]*";
+  const headers = [...source.matchAll(new RegExp(
+    `preparePlacement:(?<request>${identifier})=>\\(function\\(` +
+      `(?<context>${identifier}),(?<params>${identifier})\\)\\{`,
+    "gu",
+  ))];
+  assert.equal(headers.length, 1, "Expected one preparePlacement implementation in its semantic owner");
+  const header = headers[0];
+  const bodyOpen = header.index + header[0].length - 1;
+  const bodyClose = findMatchingBrace(source, bodyOpen);
+  assert.ok(bodyClose > bodyOpen, "Expected a complete preparePlacement implementation");
+  const body = source.slice(bodyOpen, bodyClose + 1);
+  assert.doesNotMatch(body, /execution-config-loading|getReadyClient|checkGate/u);
+
+  const { context, params } = header.groups;
+  const placement = new RegExp(
+    `${identifier}=${params}\\.ephemeral\\|\\|${params}\\.sideConversation` +
+      `\\?null:${params}\\.placement\\?\\?\\(`,
+    "u",
+  ).exec(body);
+  assert.ok(
+    placement,
+    "Expected ephemeral and side conversations to skip saved placement while explicit placement wins",
+  );
+
+  const storageContract = new RegExp(
+    `(?<sort>${identifier})\\.safeParse\\((?<storage>${identifier})\\.storage\\.readValue\\("codex-sidebar-sort-mode-v1"\\)\\)\\.data,` +
+      `(?<preferences>${identifier})=(?<schemas>${identifier})\\.${identifier}\\(\\{projectSortMode:\\k<sort>\\.optional\\(\\)\\}\\)\\.safeParse\\(\\k<storage>\\.storage\\.readValue\\("flat-project-sidebar-preferences-v1"\\)\\)\\.data`,
+    "u",
+  ).exec(body);
+  assert.ok(storageContract, "Expected direct placement storage reads");
+  assert.ok(
+    body.includes(`${storageContract.groups.storage}=${context}`),
+    "Expected placement storage reads to use the receiving owner context",
+  );
+  assert.equal(body.split('updateGlobalState("sidebar-project-thread-orders"').length - 1, 1);
+  assert.equal(body.split("Fork placement account retired").length - 1, 3);
 });
 
 test("runner context exposes enabled feature IDs", () => {

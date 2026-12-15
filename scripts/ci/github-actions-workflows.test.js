@@ -94,6 +94,7 @@ test("official Linux validation runs fully on every pull request but not hourly"
   assert.match(workflow, /^      - \.github\/workflows\/upstream-build-app\.yml$/m);
   const signedBaseline = job(workflow, "signed-baseline");
   assert.match(signedBaseline, /architecture: \[amd64, arm64\]/);
+  assert.match(signedBaseline, /runs-on: .*matrix\.architecture == 'arm64'.*'ubuntu-24\.04-arm'/);
   assert.match(signedBaseline, /name: Build required default baseline/);
   assert.match(signedBaseline, /report\.enabledFeatures\.length !== 0/);
   assert.match(signedBaseline, /requiredPatchNamesForProfile\("upstream-build"\)/);
@@ -322,7 +323,7 @@ test("Community profile isolation is validated alone against the signed package"
   const signedBaseline = job(workflow, "signed-baseline");
   assert.match(
     signedBaseline,
-    /Test profile isolation, Computer Use and account menu against the signed bundle/,
+    /Test profile isolation, Computer Use, account menu and Global Dictation against the signed bundle/,
   );
   assert.match(
     signedBaseline,
@@ -347,9 +348,41 @@ test("Community profile isolation is validated alone against the signed package"
     "linux-features/computer-use-linux/current-signed.test.js",
     "linux-features/computer-use-linux/native-applications.test.js",
     "linux-features/account-switcher/test.js",
+    "linux-features/global-dictation/test.js",
   ]) {
     assert.ok(testPaths.includes(file), `${file} must run in the signed baseline`);
   }
+  assert.match(signedBaseline, /Build Global Dictation alone from the signed package/);
+  assert.match(signedBaseline, /runs-on: .*matrix\.architecture == 'arm64'.*'ubuntu-24\.04-arm'/);
+  assert.match(signedBaseline, /mktemp -d "\$RUNNER_TEMP\/global-dictation\.XXXXXX"/);
+  assert.match(signedBaseline, /--require-applied feature:global-dictation:linux-global-dictation-hyprland-overlay/);
+});
+
+test("signed baseline exercises the verified bundled Codex CLI on every architecture", () => {
+  const workflow = read(".github/workflows/upstream-build-app.yml");
+  const signedBaseline = job(workflow, "signed-baseline");
+  assert.match(signedBaseline, /architecture: \[amd64, arm64\]/);
+  assert.match(
+    signedBaseline,
+    /CODEX_INSTALLED_CLI: \$\{\{ github\.workspace \}\}\/codex-app-\$\{\{ matrix\.architecture \}\}\/resources\/codex/,
+  );
+  const logical = signedBaseline.replace(/\\\r?\n[ \t]*/g, " ");
+  const command = logical.match(
+    /CODEX_ACCOUNT_SWITCHER_CLI="\$CODEX_INSTALLED_CLI"\s+CODEX_CLI_PATH="\$CODEX_INSTALLED_CLI"\s+node --test [^\r\n]+/,
+  );
+  assert.ok(command, "bundled CLI tests must receive the installed campaign CLI");
+  assert.match(command[0], /linux-features\/account-switcher\/test\.js/);
+  assert.match(command[0], /linux-features\/shared-app-server-socket\/test\.js/);
+  for (const name of [
+    "latest bundled CLI decodes the isolated OAuth file and supports the idle-check protocol",
+    "stock Codex authority starts through the injected transport and supports verified attachment",
+  ]) {
+    assert.ok(signedBaseline.includes(`"${name}"`), `${name} must be required to pass unskipped`);
+  }
+  assert.doesNotMatch(signedBaseline, /CODEX_INSTALLED_CLI: [^\n]*\d+\.\d+\.\d+/);
+  const buildIndex = signedBaseline.indexOf("name: Build required default baseline");
+  const cliIndex = signedBaseline.indexOf("name: Test Linux features against the verified bundled Codex CLI");
+  assert.ok(buildIndex >= 0 && cliIndex > buildIndex, "CLI tests must run after the verified install");
 });
 
 test("official Linux metadata expires after seven days", () => {

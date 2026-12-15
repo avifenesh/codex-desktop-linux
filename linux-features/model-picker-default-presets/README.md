@@ -6,11 +6,11 @@ effort pairs. It does not change the manual model list, API-key, Copilot, or
 Aeon-managed sessions, account entitlements, workspace policy, or upstream
 Ultra/XHigh gates.
 
-For an existing chat, configured pairs are kept as the composer's optimistic
-selection after the upstream next-turn settings RPC completes. This avoids a
-race where a long conversation can briefly expose stale thread metadata and
-reset the picker. Selecting a model/effort pair outside this feature's list
-removes that local override and restores the normal upstream behavior.
+For an existing ChatGPT chat, configured pairs are kept as the composer's
+optimistic selection only after a successful upstream next-turn settings write,
+including writes queued by the composer. This avoids a race where stale thread
+metadata can briefly reset the picker. Failed writes and selections outside
+this feature's list follow the upstream cleanup path.
 
 The stock Settings page controls which reasoning efforts are visible and
 whether Ultra may appear in the picker. It does not currently configure the
@@ -97,22 +97,24 @@ partially changing the app.
 The official webview is an rspack build whose application code lives in
 lazily loaded `webview/assets/async/` chunks, so every descriptor finds its
 chunk by stable content strings and then by its semantic contract, never by
-file name. The catalog normalizer, picker slider, local resolver, and local
-composer are each patched in exactly one chunk. Upstream inlines the
-model-settings hook into every composer surface, so the existing-chat
-selection patch is applied to each copy and warns about any copy that drifted.
+file name. The catalog normalizer and local composer are each patched in
+exactly one chunk. Upstream inlines the local slider resolver, the
+model-settings hook, and the shared pending-selection writer (used by both
+immediate and debounced next-turn writes) into several composer surfaces, so
+those patches are applied to each copy and warn about any copy that drifted.
 
-The local resolver contract follows the current signed stable package's
-`removeXHigh` filter and preset loop. The local composer takes its slider
-config from either of two ChatGPT-gated upstream sources; the configured list
-replaces whichever one is active. An enabled feature's descriptor mismatch
-rejects the build/update candidate and preserves the working installation.
-The composer context requires the current separate host-ID binding; the retired
-host-object context shape is rejected.
-The official-bundle CI audit includes populated presets so all seven
+The local resolver contract follows the current signed stable package's preset
+loop. The local composer takes its slider config from either of two
+ChatGPT-gated upstream sources; the configured list replaces whichever one is
+active, and its single Default fallback helper resolves the configured default.
+The current composer shows the slider for two or more selections without a
+separate minimum or reset hook, so no slider-minimum patch is needed. An
+enabled feature's descriptor mismatch rejects the build/update candidate and
+preserves the working installation.
+The official-bundle CI audit includes populated presets so all six
 descriptors are checked, including the upstream Default-option compatibility
 audit (the merged picker's Default option must use the catalog slider settings
-exclusively) and the upstream reset-effect audit.
+exclusively).
 
 ## Test
 

@@ -21,7 +21,7 @@ const fixture = [
   'let k=await thread({appServerConnection:e,appVersion:z,selection:f,hostServicesPipePath:null,includePrivateProcessEnv:!1});globalThis.lastThread=k;',
   'let t={browserBackends:v,deferTools:true,confirmationPolicyConfig:"{}",omitCuaConfirmationPolicyBySku:false,surfaces:S,nodeRepl:k["mcp_servers.node_repl"]};',
   'let x=await async function(e){let p=lookup({marketplaceName:e.marketplaceName,marketplaces:e.marketplaces,pluginName:pluginIds.cua});if(!p?.plugin.installed)return!1;',
-  'let r=(0,plugins.root)({codexHome:e.codexHome,localVersion:p.plugin.localVersion,marketplaceName:p.marketplace.name,pluginName:p.plugin.name});',
+  'let r=plugins.root({codexHome:e.codexHome,localVersion:p.plugin.localVersion,marketplaceName:p.marketplace.name,pluginName:p.plugin.name});',
   'return await synchronize(r,e)}({...t,codexHome:w,marketplaceName:y,marketplaces:g});',
   'let C=true,I="{}";return await e.sendAppServerRequest("config/batchWrite",{edits:[],expectedVersion:null}),{selection:f,cuaReplEnabled:C,executorLaunch:x,confirmationPolicyConfig:I}}',
   'async function thread({appServerConnection:e,appVersion:t,selection:r,verifyBrowserService:n=!1,includePrivateProcessEnv:i=!0,hostServicesPipePath:h=null}){',
@@ -30,7 +30,7 @@ const fixture = [
   'if(null==y)return null;return y}',
   'async function resume(s){let o=s?.selection??await select(),c={env:{}};',
   'return build({browserBackends:o.browserBackends,deferTools:o.desktopFeatureAvailability.deferCuaTools,confirmationPolicyConfig:s.confirmationPolicyConfig,omitCuaConfirmationPolicyBySku:o.desktopFeatureAvailability.omitCuaConfirmationPolicyBySku,surfaces:o.cuaReplSurfaces,nodeRepl:c})}',
-  'async function select(){let u=true,t={computerUse:true,browserUseTinysky:true},c={enabled:true,paths:{serviceAppPath:null}},o={platform:"linux"},h=u&&t.computerUse&&c.enabled&&("win32"===o.platform||"darwin"===o.platform&&null!=c.paths.serviceAppPath),p=t.computerUse&&(!t.browserUseTinysky||"darwin"!==o.platform||c.enabled),m=[];',
+  'async function select(){let u=true,t={computerUse:true,browserUseTinysky:true},c={browserServicePluginVersion:null,computerUseEnabled:true,paths:{serviceAppPath:null}},o={platform:"linux"},h=u&&t.computerUse&&c.computerUseEnabled&&("win32"===o.platform||"darwin"===o.platform&&null!=c.paths.serviceAppPath),p=t.computerUse&&(!t.browserUseTinysky||"darwin"!==o.platform||c.computerUseEnabled),m=[];',
   'h&&m.push("computer");return{codexHome:"/codex",marketplaceName:"m",browserServicePluginVersion:null,desktopFeatureAvailability:{deferCuaTools:false,omitCuaConfirmationPolicyBySku:false},runtimePaths:o,shouldUseWslPaths:false,browserBackends:[],computerUse:p,computerUsePaths:c.paths,cuaReplSurfaces:m}}',
   'globalThis.api={initialize,resume,select,getLastThread:()=>globalThis.lastThread};',
 ].join("");
@@ -101,6 +101,7 @@ test("changed or ambiguous semantic owners fail closed", () => {
     fixture.replace('o.sky="@oai/sky/service"', 'o.sky="@oai/changed/service"'),
     fixture.replace("confirmationPolicyConfig:c=", "changedPolicy:c="),
     fixture.replace('sky:"@oai/sky/service"', 'sky:"@oai/changed/service"'),
+    fixture.replaceAll("c.computerUseEnabled", "c.enabled"),
   ]) {
     assert.throws(() => applyUnifiedComputerUsePatch(changed), /unified Computer Use contract drift/u);
   }
@@ -116,8 +117,8 @@ test("a previous-head patch without startup root publication fails closed", () =
   assert.doesNotMatch(previousHead, /codexLinuxUnifiedCuaStartup/u);
   assert.throws(() => applyUnifiedComputerUsePatch(previousHead), /partial unified Computer Use patch/u);
 
-  const damagedStartup = patched.replace("f.codexLinuxCuaPluginRoot=(0,plugins.root)",
-    "f.changedRoot=(0,plugins.root)");
+  const damagedStartup = patched.replace("f.codexLinuxCuaPluginRoot=plugins.root",
+    "f.changedRoot=plugins.root");
   assert.notEqual(damagedStartup, patched);
   assert.throws(() => applyUnifiedComputerUsePatch(damagedStartup),
     /startup verified-root publication matched 0 times/u);

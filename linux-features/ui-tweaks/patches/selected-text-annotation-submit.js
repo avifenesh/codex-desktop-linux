@@ -51,8 +51,8 @@ function occurrenceCount(source, text) {
 function shortcutContract(source) {
   const { escapeRegExp, findMatchingBrace } = helpers();
   const commandAnchor = uniqueMatch(source,
-    `"focusPageBlockControls"===(?<command>${IDENT})\\|\\|` +
-      `"copyPageLink"===\\k<command>\\|\\|"clearAllUnreads"===\\k<command>(?![\\w$])`,
+    `(?<![\\w$.])${IDENT}\\.${IDENT}\\((?<command>${IDENT}),"focusPageBlockControls","newPrivatePage","copyPageLink"\\)` +
+      `\\|\\|"clearAllUnreads"===\\k<command>(?![\\w$])`,
     "app shortcut editable-scope anchor");
   const start = source.lastIndexOf("function ", commandAnchor.index);
   const header = new RegExp(`^function ${IDENT}\\(${IDENT}\\)\\{`, "u").exec(source.slice(start));
@@ -70,10 +70,11 @@ function shortcutContract(source) {
     `(?<handler>${IDENT})=(?<event>${IDENT})=>\\{` +
       `(?<guard>/\\*${escapeRegExp(HANDLER_MARKER)}\\*/` +
         `if\\(${GUARD_NAME}\\(${escapeRegExp(command)},\\k<event>\\)\\)return;)?` +
-      `if\\(\\k<event>\\.target instanceof Element&&\\k<event>\\.target,\\k<event>\\.defaultPrevented\\)return;`,
+      `let ${IDENT}=\\k<event>\\.target instanceof Element\\?\\k<event>\\.target:null;` +
+      `if\\(\\k<event>\\.defaultPrevented\\)return;`,
     "app shortcut keydown handler");
   const event = handler.groups.event;
-  uniqueMatch(body, `\\(0,${IDENT}\\.${IDENT}\\)\\(${escapeRegExp(command)},${escapeRegExp(event)}\\)\\)*&&\\(?` +
+  uniqueMatch(body, `(?<![\\w$.])${IDENT}\\.${IDENT}\\(${escapeRegExp(command)},${escapeRegExp(event)}\\)\\)*&&\\(?` +
     `${escapeRegExp(event)}\\.preventDefault\\(\\)`, "app command dispatch");
   uniqueMatch(body, `onKeyDown:${escapeRegExp(handler.groups.handler)}(?=[,}])`, "registered shortcut handler");
   const injection = `/*${HANDLER_MARKER}*/if(${GUARD_NAME}(${command},${event}))return;`;
@@ -108,12 +109,13 @@ const CARD_NEEDLES = ["onKeyDownCapture:", ".nativeEvent.isComposing)return;"];
 const MODULE_TABLE = "export const __webpack_modules__={";
 
 // Splits an rspack chunk into its module factories. Each entry is
-// `<id>(<module>,<exports>,<require>){...}` in the chunk's module table.
+// `<id>(<module>,<exports>,<require>){...}` or
+// `<id>:(function(<module>,<exports>,<require>){...})` in the module table.
 function webpackModules(source) {
   const { findMatchingBrace } = helpers();
   const table = source.indexOf(MODULE_TABLE);
   if (table < 0 || table !== source.lastIndexOf(MODULE_TABLE)) return null;
-  const header = new RegExp(`(?:"((?:[^"\\\\]|\\\\.)+)"|([\\w$]+))\\((${IDENT}(?:,${IDENT})*)?\\)\\{`, "uy");
+  const header = new RegExp(`(?:"((?:[^"\\\\]|\\\\.)+)"|([\\w$]+))(?<wrapped>:\\(function)?\\((${IDENT}(?:,${IDENT})*)?\\)\\{`, "uy");
   const modules = [];
   let index = table + MODULE_TABLE.length;
   while (source[index] !== "}") {
@@ -123,8 +125,11 @@ function webpackModules(source) {
     const open = index + match[0].length - 1;
     const close = findMatchingBrace(source, open);
     if (close < 0) return null;
-    modules.push({ id: match[1] ?? match[2], params: (match[3] ?? "").split(","), body: source.slice(index, close + 1) });
-    index = close + 1;
+    const wrapped = match.groups.wrapped != null;
+    if (wrapped && source[close + 1] !== ")") return null;
+    modules.push({ id: match[1] ?? match[2], params: match[4] ? match[4].split(",") : [],
+      body: source.slice(open + 1, close) });
+    index = close + (wrapped ? 2 : 1);
     if (source[index] === ",") index += 1;
     else if (source[index] !== "}") return null;
   }
@@ -180,9 +185,34 @@ function validateNativeEditor(editorChunks, cardChunks) {
     if (closingBrace < 0) throw new Error("Native annotation keydown handler body drifted");
     const body = card.body.slice(openingBrace, closingBrace + 1);
     const event = escapeRegExp(keydown.groups.event);
-    uniqueMatch(body, `"Enter"===${event}\\.key&&!${event}\\.altKey&&!${event}\\.shiftKey&&` +
-      `\\(${event}\\.metaKey\\|\\|${event}\\.ctrlKey\\)`, "native annotation Ctrl+Enter path");
-    if (!body.includes('"direct"')) throw new Error("Native annotation direct-submit path drifted");
+    uniqueMatch(body, `if\\("Enter"!==${event}\\.key\\)return;`, "native annotation Enter guard");
+    const keyboardSubmit = uniqueMatch(body,
+      // Upstream tests the primary modifier through its shared
+      // `e.metaKey||e.ctrlKey` helper module, e.g. `t$.L(e)`.
+      `if\\(!${event}\\.altKey&&!${event}\\.shiftKey&&(?<![\\w$.])${IDENT}\\.${IDENT}\\(${event}\\)&&` +
+      `${IDENT}\\.includes\\(${event}\\.currentTarget\\)&&\\([^{};]+\\)\\)\\{` +
+      `${event}\\.preventDefault\\(\\),${event}\\.stopPropagation\\(\\),${event}\\.repeat\\|\\|` +
+      `(?<submit>${IDENT})\\((?<mode>${IDENT}),"keyboard"\\);return\\}`, "native annotation Ctrl+Enter path");
+    const mode = escapeRegExp(keyboardSubmit.groups.mode);
+    // Ctrl+Enter uses the modified submit mode that upstream's inline
+    // resolver makes "direct" for both edited and newly created annotations.
+    uniqueMatch(card.body,
+      `\\{(?:${IDENT}:${IDENT},)*modifiedSubmitMode:${mode}(?:,${IDENT}:${IDENT})*\\}=function\\(\\{[^{}]*\\}\\)\\{` +
+        `[^{}]*\\{[^{}]*modifiedSubmitMode:${IDENT}&&${IDENT}\\?"direct":"saved"[^{}]*\\};` +
+        `let (?<created>${IDENT})=${IDENT}&&"saved"===${IDENT}\\?"direct":"saved";` +
+        `return\\{[^{}]*modifiedSubmitMode:\\k<created>[,}]`,
+      "native annotation keyboard direct mode");
+    const submit = uniqueMatch(card.body,
+      `function ${escapeRegExp(keyboardSubmit.groups.submit)}\\((?<modeParam>${IDENT}),${IDENT}="button"\\)\\{`,
+      "native annotation submit function");
+    const submitOpen = submit.index + submit[0].length - 1;
+    const submitEnd = findMatchingBrace(card.body, submitOpen);
+    if (submitEnd < 0) throw new Error("Native annotation submit function body drifted");
+    const callback = uniqueMatch(card.body, `onDirectSubmit:(?<callback>${IDENT})(?=[,}])`,
+      "native annotation direct-submit callback").groups.callback;
+    uniqueMatch(card.body.slice(submitOpen, submitEnd + 1),
+      `case"submit":"direct"===${escapeRegExp(submit.groups.modeParam)}\\?${escapeRegExp(callback)}\\(${IDENT}\\.payload\\)`,
+      "native annotation direct-submit dispatch");
   }
 }
 

@@ -22,15 +22,15 @@ const {
 
 // Shapes below follow the current signed rspack webview.
 function currentAppShellTabLayoutFixture() {
-  return 'function tabs(){let e8=!0,ez=!0,eN=!1,t$=ew.map((e,t)=>{let n=t===eW,i=e.render({disabled:e.disabled,isActive:n,isClosable:e.isClosable,isPresented:!!e.presentedContent,isRenaming:e.renameState.active,animateLayout:e8,animateExit:ez&&!eN,animatePosition:ez&&eN,animateWidth:tA,closeButtonTabIndex:-1,controller:eF,dragActivator:"tab",shortcutHint:null});return i});return t$}';
+  return 'function tabs(){let e8=!0,ez=!0,eN=!1,t$=ew.map((e,t)=>{let n=t===eW,i=e.render({disabled:e.disabled,isActive:n,isClosable:e.isClosable,isRenaming:ta===e.id,animateLayout:e8,animateExit:ez&&!eN,animatePosition:ez&&eN,animateWidth:tA,layoutTransition:tB,closeButtonTabIndex:-1,controller:eF,dragActivator:"tab",shortcutHint:null});return i});return t$}';
 }
 
 function currentSidebarFixture() {
-  return '(0,r.jsxs)("div",{...pi.rW.sidebarScroll,className:(0,o.A)("relative isolate flex min-h-0 flex-1 flex-col gap-(--sidebar-section-gap) overflow-x-hidden overflow-y-auto contain-pane-overscroll scroll-pb-[var(--padding-row-x)] pt-(--sidebar-scroll-content-top-padding) pb-row-x [--radius-token-row:10px] [contain:layout_paint]",pL.A.threadScroller,pL.A.headerFadeMask,pL.A.withoutFooterFade,null!=O&&"[--sidebar-scroll-content-top-padding:var(--spacing-nav-row-gap)]",U&&pL.A.stickySectionHeaders),ref:P,onScroll:e=>{if(P.current!==e.currentTarget)return;let t=Q.current;(null==t||e.timeStamp-t>=250)&&((0,lZ.e)(),Q.current=e.timeStamp),(0,pR.yg)();let{scrollTop:n}=e.currentTarget;K||(Y.current.revealCanceledByScroll=!0,j?.(n>0),_(n))},children:[]})';
+  return '(0,r.jsxs)("div",{...pi.rW.sidebarScroll,className:(0,o.A)("relative isolate flex min-h-0 flex-1 flex-col gap-(--sidebar-section-gap) overflow-x-hidden overflow-y-auto contain-pane-overscroll scroll-pb-[var(--padding-row-x)] pt-(--sidebar-scroll-content-top-padding) pb-row-x [--radius-token-row:10px] [contain:layout_paint]",pL.A.threadScroller,Z?pL.A.footerFadeMask:[pL.A.headerFadeMask,pL.A.withoutFooterFade],null!=O?"pt-nav-row-gap":"pt-(--sidebar-scroll-content-top-padding)",U&&pL.A.stickySectionHeaders),ref:P,onScroll:e=>{if(P.current!==e.currentTarget)return;let t=Q.current;(null==t||e.timeStamp-t>=250)&&((0,lZ.e)(),Q.current=e.timeStamp),(0,pR.yg)();let{scrollTop:n}=e.currentTarget;j?.(n>0),K||(Y.current.skipRepeatReveal=!0,_(n))},children:[]})';
 }
 
 function currentMarkdownStylesheetFixture() {
-  return ".MarkdownRoot-rZKhxa[data-markdown-animated] :is(.FadeIn-RqQvGR,.HorizontalRule-ByOEk_,.ListItem-ncLgmg,.TableRow-ENsaGm,.Blockquote-EqEEot){opacity:1;animation:fade-in-HYTrVJ var(--duration,var(--transition-duration-basic)) var(--fade-easing,cubic-bezier(.37, .55, .86, .88)) both;animation-delay:var(--fade-delay,0s)}.MarkdownRoot-rZKhxa[data-markdown-animated] .FadeListDecoration-F9SN5z::marker{animation:fade-in-marker-re9IOT var(--duration,var(--transition-duration-basic)) var(--fade-easing,cubic-bezier(.37, .55, .86, .88)) forwards;animation-delay:var(--fade-delay,0s)}.MarkdownRoot-rZKhxa.AdaptiveStreaming-uuYOZc .FadeIn-RqQvGR,.MarkdownRoot-rZKhxa.AdaptiveStreaming-uuYOZc .FadeListDecoration-F9SN5z::marker{--duration:var(--animation-duration-streaming-text)}.MarkdownRoot-rZKhxa[data-markdown-animated] .ImageEnter-TCwnvk{transform-origin:50%;animation:.18s ease-out both image-enter-VfEUgK}";
+  return ".MarkdownRoot-rZKhxa[data-markdown-animated] .FadeIn-RqQvGR,.MarkdownRoot-rZKhxa[data-markdown-animated] .HorizontalRule-ByOEk_,.MarkdownRoot-rZKhxa[data-markdown-animated]:where(:not(.AdaptiveStreaming-uuYOZc)) .ListItem-ncLgmg,.MarkdownRoot-rZKhxa[data-markdown-animated]:where(:not(.AdaptiveStreaming-uuYOZc)) .TableRow-ENsaGm,.MarkdownRoot-rZKhxa[data-markdown-animated]:where(:not(.AdaptiveStreaming-uuYOZc)) .Blockquote-EqEEot{opacity:1;animation:fade-in-HYTrVJ var(--duration,var(--transition-duration-basic)) var(--fade-easing,cubic-bezier(.37, .55, .86, .88)) both;animation-delay:var(--fade-delay,0s)}.MarkdownRoot-rZKhxa[data-markdown-animated] .FadeListDecoration-F9SN5z::marker{animation:fade-in-marker-re9IOT var(--duration,var(--transition-duration-basic)) var(--fade-easing,cubic-bezier(.37, .55, .86, .88)) forwards;animation-delay:var(--fade-delay,0s)}.MarkdownRoot-rZKhxa.AdaptiveStreaming-uuYOZc .FadeIn-RqQvGR,.MarkdownRoot-rZKhxa.AdaptiveStreaming-uuYOZc .FadeListDecoration-F9SN5z::marker{--duration:var(--animation-duration-streaming-text)}.MarkdownRoot-rZKhxa[data-markdown-animated] .ImageEnter-TCwnvk{transform-origin:50%;animation:.18s ease-out both image-enter-VfEUgK}";
 }
 
 function withExtractedApp(files, callback) {
@@ -91,7 +91,10 @@ test("sidebar workaround fails closed for duplicate or drifted containers", () =
   for (const drifted of [
     source + source,
     source.replace("[contain:layout_paint]", "[contain:paint]"),
-    source.replace("Y.current.revealCanceledByScroll=!0,", ""),
+    source.replace("Y.current.skipRepeatReveal=!0,", ""),
+    // 26.1204-shaped handler and class list are no longer accepted.
+    source.replace("skipRepeatReveal=!0", "revealCanceledByScroll=!0"),
+    source.replace("Z?pL.A.footerFadeMask:[pL.A.headerFadeMask,pL.A.withoutFooterFade]", "pL.A.headerFadeMask,pL.A.withoutFooterFade"),
   ]) {
     assert.equal(descriptors[0].assetMatch(drifted), false);
     const result = captureWarnings(() => descriptors[0].apply(drifted));
@@ -108,6 +111,9 @@ test("current app-shell tab workaround disables tab layout animation", () => {
   assert.doesNotThrow(() => new Function(patched));
   assert.equal(matchesLinuxAppShellTabLayoutPerformanceContract(patched), true);
   assert.equal(applyLinuxAppShellTabLayoutPerformancePatch(patched), patched);
+  // The flag name can occur elsewhere in the matched call, e.g. "tab" in tab.render.
+  const collision = source.replace("animateLayout:e8", "animateLayout:e");
+  assert.equal(applyLinuxAppShellTabLayoutPerformancePatch(collision), collision.replace("animateLayout:e,", "animateLayout:!1,"));
 });
 
 test("app-shell tab workaround fails closed for missing, duplicate, mixed, and partial owners", () => {
@@ -132,7 +138,7 @@ test("current Markdown animation workaround disables streaming fades", () => {
   assert.equal(matchesLinuxMarkdownAnimationPerformanceContract(source), true);
   const patched = applyLinuxMarkdownAnimationPerformancePatch(source);
   assert.notEqual(patched, source);
-  assert.match(patched, /\.Blockquote-EqEEot\)\{opacity:1;animation:none\}/u);
+  assert.match(patched, /\.Blockquote-EqEEot\{opacity:1;animation:none\}/u);
   assert.match(patched, /FadeListDecoration-F9SN5z::marker\{animation:none\}/u);
   assert.match(patched, /AdaptiveStreaming-uuYOZc \.FadeIn-RqQvGR/u);
   assert.match(patched, /ImageEnter-TCwnvk\{transform-origin:50%;animation:\.18s ease-out both image-enter-VfEUgK\}/u);
@@ -144,6 +150,13 @@ test("Markdown animation workaround fails closed without the image rule or with 
   const source = currentMarkdownStylesheetFixture();
   for (const drifted of [
     source.replace("both image-enter-VfEUgK", "both image-pop-VfEUgK"),
+    source.replace(":where(:not(.AdaptiveStreaming-uuYOZc)) ", " "),
+    source.replace("[data-markdown-animated]:where", "[data-markdown-animated-legacy]:where"),
+    source.replace(":where(:not(.AdaptiveStreaming-uuYOZc)) .Blockquote-", ":where(:not(.AdaptiveStreaming-other1)) .Blockquote-"),
+    source.replace(
+      ".MarkdownRoot-rZKhxa[data-markdown-animated] .FadeIn-RqQvGR,.MarkdownRoot-rZKhxa[data-markdown-animated] .HorizontalRule-ByOEk_,",
+      ".MarkdownRoot-rZKhxa[data-markdown-animated] :is(.FadeIn-RqQvGR,.HorizontalRule-ByOEk_),",
+    ),
     source + source,
   ]) {
     assert.equal(matchesLinuxMarkdownAnimationPerformanceContract(drifted), false);

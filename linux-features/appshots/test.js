@@ -48,6 +48,24 @@ function appshotAvailabilityAtomBundleFixture() {
 
 function appshotMainProcessBundleFixture() {
   // rspack main-process shape: an `appshotCapture` app service class built
+  // only for macOS and Windows; capture updates flow through the retained
+  // `onUpdate` RPC callback passed as the second `start` argument.
+  return [
+    "var OH=new Map;",
+    "function OG(e){let{origin:r,windowManager:i,requestId:n,onUpdate:a}=e;let l={origin:r,windowManager:i,onUpdate:a.dup(),abortController:new AbortController};return OH.set(n,l),l}",
+    "class OZ extends TF{options;abortController=new AbortController;constructor(e){super(),this.options=e}",
+    '[Symbol.dispose](){this.abortController.abort()}async getFrontmostWindow(){return this.abortController.signal.aborted||this.options.origin.isDestroyed()||this.options.windowManager.accountWindows.isCovered(this.options.origin)?null:"win32"===process.platform?bridge(this.options.origin):oI()}',
+    "async start({animationDestination:e,animationPresentationStyle:t,bundleIdentifier:r,requestId:i},n){let{origin:s,settings:a,windowManager:o,requestComputerUseCaptureWorker:l,subscribeComputerUseCaptureWorkerEvent:c,windowsCaptureNativeBridge:d}=this.options;if(this.abortController.signal.aborted||s.isDestroyed()||o.accountWindows.isCovered(s))return null;",
+    'return"win32"===process.platform?OK({bundleIdentifier:r,origin:s,requestId:i,onUpdate:n,windowManager:o}):null==l||null==c?null:Oz({bundleIdentifier:r,origin:s,requestId:i,onUpdate:n,windowManager:o})}}',
+    "function services(e,g){return{",
+    'appshotCapture:"darwin"===process.platform&&null!=this.options.requestComputerUseWorker&&null!=this.options.subscribeComputerUseCaptureWorkerEvent||"win32"===process.platform&&null!=this.options.windowsCaptureNativeBridge?new OZ({origin:e,windowManager:g}):void 0',
+    "}}",
+  ].join("");
+}
+
+// Retired main-process shape that sent `computer-use-capture-updated` view messages.
+function retiredViewMessageAppshotMainProcessBundleFixture() {
+  // rspack main-process shape: an `appshotCapture` app service class built
   // only for macOS and Windows.
   return [
     "var OH=new Map;",
@@ -97,6 +115,9 @@ for (const location of ["installed", "cache", "retired only"]) {
     fs.writeFileSync(path.join(plugin, ".mcp.json"), JSON.stringify({
       mcpServers: { cua_repl: { command: "node", args: [], enabled: false } },
     }));
+    const banner = path.join(resources, "cua_node/lib/node_modules/@oai/cua-repl/instructions/banner.js");
+    fs.mkdirSync(path.dirname(banner), { recursive: true });
+    fs.writeFileSync(banner, 'await import("@oai/cua/tinyskyAlt");\n');
     const backend = path.join(workspace, "backend");
     fs.writeFileSync(backend, '#!/bin/sh\n[ "$1" = windows ] || exit 1\nprintf \'%s\\n\' \'{"backend":"staged-unified","windows":[]}\'\n', { mode: 0o755 });
     execFileSync("bash", [path.join(__dirname, "../computer-use-linux/stage.sh")], {
@@ -615,9 +636,13 @@ test("AppShots capture service patch fails closed and warns on drift", () => {
   const patched = applyLinuxAppshotMainProcessPatch(current);
   for (const source of [
     retiredIpc,
+    retiredViewMessageAppshotMainProcessBundleFixture(),
     current.replace("appshotCapture:", "appshotCaptureService:"),
-    current.replace('aborted?null:"win32"', 'aborted?null:"darwin"'),
-    current.replace("windowManager:a,", "windowManager:a,windowManager:b,"),
+    current.replace('isCovered(this.options.origin)?null:"win32"', 'isCovered(this.options.origin)?null:"darwin"'),
+    current.replace("windowManager:o,", "windowManager:o,windowManager:b,"),
+    current.replace("onUpdate:a.dup(),", "onUpdate:a,"),
+    current.replace("},n){let{origin:s", "}){let{origin:s"),
+    current.replace("s.isDestroyed()||o.accountWindows.isCovered(s)", "s.isDestroyed()||a.accountWindows.isCovered(s)"),
     current + current,
     patched.replace('"linux"===process.platform||"darwin"', '"darwin"'),
   ]) {
@@ -636,11 +661,11 @@ test("routes AppShots capture through the self-contained Linux feature", () => {
 
   assert.match(
     patched,
-    /aborted\?null:"linux"===process\.platform\?codexLinuxAppshotFrontmostWindow\(\):"win32"===process\.platform/,
+    /isCovered\(this\.options\.origin\)\?null:"linux"===process\.platform\?codexLinuxAppshotFrontmostWindow\(\):"win32"===process\.platform/,
   );
   assert.match(
     patched,
-    /aborted\)return null;if\("linux"===process\.platform\)return codexLinuxAppshotStartCapture\(\{origin:i,requestId:n,bundleIdentifier:r,windowManager:a\}\);/,
+    /isCovered\(s\)\)return null;if\("linux"===process\.platform\)return codexLinuxAppshotStartCapture\(\{origin:s,requestId:i,bundleIdentifier:r,onUpdate:n,signal:this\.abortController\.signal\}\);/,
   );
   assert.match(patched, /appshotCapture:"linux"===process\.platform\|\|"darwin"===process\.platform/);
   assert.doesNotThrow(() => new Function("TF", "bridge", "oI", "OK", "Oz", "require", patched));
@@ -689,10 +714,9 @@ test("routes AppShots capture through the self-contained Linux feature", () => {
   assert.doesNotMatch(patched, /i\.join\(r\.tmpdir\(\),`codex-appshot-\$\{/);
   assert.doesNotMatch(patched, /\[`appshot`/);
   assert.doesNotMatch(patched, /bare-modifier-monitor/);
-  assert.match(
-    patched,
-    /function codexLinuxAppshotSend\(e,t,n,r\)\{try\{e\.sendInlineMessageForView\(t,\{requestId:n,type:`computer-use-capture-updated`,update:r\}\)\}catch\{\}\}/,
-  );
+  assert.match(patched, /function codexLinuxAppshotSend\(e,t\)\{try\{e\(t\)\}catch\{\}\}/);
+  assert.match(patched, /function codexLinuxAppshotUpdateSink\(e,t\)\{let n=e\.dup\(\)/);
+  assert.doesNotMatch(patched, /computer-use-capture-updated/);
   assert.doesNotMatch(
     patched,
     /codex_desktop:message-for-view/,
@@ -1254,14 +1278,14 @@ function x11AppshotCaptureFixture({ backend = "x11", initiallyFocused = false, f
     if (failure === "bounds-changed") external.bounds.x = 20;
     return { dataURL };
   };
-  context.codexLinuxAppshotSend = (_manager, _origin, _request, update) => {
+  context.codexLinuxAppshotSend = (_emit, update) => {
     if (!initiallyFocused) assert.equal(desktop.focused, true, "restore before delivering any content");
     updates.push(update);
   };
   return {
     context, desktop, external, updates, activations,
     screenshots: () => screenshots,
-    capture: () => context.codexLinuxAppshotCapture({ origin: "fixture", requestId: "fixture", windowManager: {} }),
+    capture: () => context.codexLinuxAppshotCapture({ origin: "fixture", requestId: "fixture", emit: () => {} }),
   };
 }
 
@@ -1473,7 +1497,7 @@ test("AppShots restores ChatGPT after successful and failed Hyprland capture", a
   context.codexLinuxAppshotScreenshot = async () => ({
     dataURL: "data:image/png;base64,AA==",
   });
-  context.codexLinuxAppshotSend = (_manager, _origin, _requestId, update) => {
+  context.codexLinuxAppshotSend = (_emit, update) => {
     updates.push(update.type);
     trace.push(`send:${update.type}`);
   };
@@ -1487,7 +1511,7 @@ test("AppShots restores ChatGPT after successful and failed Hyprland capture", a
     bundleIdentifier: "chromium",
     origin: "view",
     requestId: "success",
-    windowManager: {},
+    emit: () => {},
   });
   assert.deepEqual(updates, ["metadata", "axText", "screenshot", "completed"]);
   assert.deepEqual(restoreCalls, [0x100]);
@@ -1510,7 +1534,7 @@ test("AppShots restores ChatGPT after successful and failed Hyprland capture", a
       bundleIdentifier: "chromium",
       origin: "view",
       requestId: "failure",
-      windowManager: {},
+      emit: () => {},
     }),
     /Expected capture failure/,
   );
@@ -1533,7 +1557,7 @@ test("AppShots restores ChatGPT after successful and failed Hyprland capture", a
       bundleIdentifier: "chromium",
       origin: "view",
       requestId: "restore-failure",
-      windowManager: {},
+      emit: () => {},
     }),
     /Could not verify ChatGPT focus restoration/,
   );
@@ -1644,7 +1668,7 @@ test("AppShots captures accessibility and pixels concurrently", async () => {
     bundleIdentifier: "chromium",
     origin: "view",
     requestId: "parallel",
-    windowManager: {},
+    emit: () => {},
   });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(screenshotStarted, true);
@@ -1678,17 +1702,25 @@ test("AppShots serializes capture transactions", async () => {
     });
   context.codexLinuxAppshotSend = () => {};
 
+  const disposed = [];
+  const updateStub = (name) => ({
+    dup() {
+      const retained = (update) => Promise.resolve(update);
+      retained[Symbol.dispose] = () => disposed.push(name);
+      return retained;
+    },
+  });
   context.codexLinuxAppshotStartCapture({
     bundleIdentifier: "first",
     origin: "view",
     requestId: "first",
-    windowManager: {},
+    onUpdate: updateStub("first"),
   });
   context.codexLinuxAppshotStartCapture({
     bundleIdentifier: "second",
     origin: "view",
     requestId: "second",
-    windowManager: {},
+    onUpdate: updateStub("second"),
   });
   scheduled.splice(0).forEach((callback) => callback());
   await new Promise((resolve) => setImmediate(resolve));
@@ -1699,6 +1731,62 @@ test("AppShots serializes capture transactions", async () => {
   assert.deepEqual(started, ["first", "second"]);
   releases.shift()();
   await context.codexLinuxAppshotCaptureQueue;
+});
+
+test("AppShots retains the RPC update callback until the capture settles or the service aborts", async () => {
+  const patched = applyLinuxAppshotMainProcessPatch(appshotMainProcessBundleFixture());
+  const helperStart = patched.lastIndexOf(";function codexLinuxAppshotRequire");
+  const context = vm.createContext({
+    Buffer,
+    console: { warn() {} },
+    process: { env: {}, pid: 101, platform: "linux", resourcesPath: "" },
+    require() {
+      throw new Error("No module access expected");
+    },
+    setTimeout,
+    // Electron exposes `Symbol.dispose` natively; share the host realm symbol here.
+    Symbol,
+  });
+  vm.runInContext(patched.slice(helperStart), context, { timeout: 1_000 });
+  const events = [];
+  const stub = (name) => ({
+    dup() {
+      events.push(["dup", name]);
+      const retained = (update) => {
+        events.push(["update", name, update.type]);
+        return Promise.resolve();
+      };
+      retained[Symbol.dispose] = () => events.push(["dispose", name]);
+      return retained;
+    },
+  });
+
+  const settled = context.codexLinuxAppshotUpdateSink(stub("settled"), new AbortController().signal);
+  settled({ type: "metadata" });
+  settled({ type: "completed" });
+  settled({ type: "screenshot" });
+
+  const aborts = new AbortController();
+  const aborted = context.codexLinuxAppshotUpdateSink(stub("aborted"), aborts.signal);
+  aborted({ type: "axText" });
+  aborts.abort();
+  aborted({ type: "failed" });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(events)), [
+    ["dup", "settled"],
+    ["update", "settled", "metadata"],
+    ["update", "settled", "completed"],
+    ["dispose", "settled"],
+    ["dup", "aborted"],
+    ["update", "aborted", "axText"],
+    ["dispose", "aborted"],
+  ]);
+
+  const done = new AbortController();
+  done.abort();
+  assert.equal(context.codexLinuxAppshotStartCapture({ origin: "view", requestId: "late", bundleIdentifier: "x", onUpdate: stub("late"), signal: done.signal }), null);
+  assert.equal(context.codexLinuxAppshotStartCapture({ origin: "view", requestId: "none", bundleIdentifier: "x", onUpdate: null }), null);
+  assert.equal(events.some(([, name]) => name === "late"), false);
 });
 
 test("AppShots preserves window captures and cleans private temporary directories", async () => {

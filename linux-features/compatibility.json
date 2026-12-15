@@ -3,6 +3,7 @@
     "zed-opener": "open-target-discovery"
   },
   "retired": [
+    "api-key-model-visibility",
     "codex-wrapper-updater",
     "conversation-delete",
     "conversation-mode",
@@ -11,6 +12,7 @@
     "fork-sidebar-fallback",
     "open-target-discovery",
     "ssh-command-wrapper",
+    "tray-usage",
     "x11-ewmh-computer-use"
   ]
 }

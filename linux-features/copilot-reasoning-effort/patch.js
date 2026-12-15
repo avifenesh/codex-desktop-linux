@@ -34,36 +34,30 @@ function warn(message, skipDescription) {
 
 // --- Persistence owner (validation only) ------------------------------------
 
-// Upstream persists Copilot model and effort selections through its model
-// settings hook. The hook is copied into every composer surface chunk; each
-// copy must still write the default through setDefaultModelConfig and route
-// both the "default" and "current" scopes through the same writer.
+// Validate the real next-turn effort writer and the independent default
+// writers. Copilot's native default service writes the model only.
 function matchesCopilotModelAndReasoningPersistenceContract(source) {
   const exportedMatches = findAllMatches(source, new RegExp(
-    `setDefaultModelAndReasoningEffort:${JS_IDENT},` +
-      `setModelAndReasoningEffortForNextTurn:${JS_IDENT},` +
-      `setModelAndReasoningEffort:${JS_IDENT},modelSettings:${JS_IDENT}`,
+    `modelSettings:${JS_IDENT},setDefaultModelAndReasoningEffort:${JS_IDENT},` +
+      `async setModelAndReasoningEffortForNextTurn\\((${JS_IDENT}),(${JS_IDENT})\\)\\{` +
+      `let (${JS_IDENT})=${JS_IDENT}\\(\\1\\);[^{}]{0,150}` +
+      // The next-turn selection goes through upstream's pending-write helper,
+      // which runs the next-turn writer immediately with the same selection.
+      `let (${JS_IDENT})=\\{model:\\3,reasoningEffort:\\2\\};` +
+      `await ${JS_IDENT}\\.${JS_IDENT}\\(${JS_IDENT},${JS_IDENT},\\4,\\(\\)=>${JS_IDENT}\\(\\4\\),"immediate"\\)` +
+      `\\},setModelAndReasoningEffort:${JS_IDENT}`,
   ));
   if (exportedMatches.length !== 1) return false;
 
   const match = exportedMatches[0];
-  const ownerRegion = source.slice(Math.max(0, match.index - 15_000), match.index + match[0].length);
-  const defaultWrites = findAllMatches(
-    ownerRegion,
-    new RegExp(`\\.setDefaultModelConfig\\(${JS_IDENT},${JS_IDENT},${JS_IDENT}\\.profile\\)`),
-  );
-  const defaultWrappers = findAllMatches(
-    ownerRegion,
-    new RegExp(`=>(${JS_IDENT})\\(${JS_IDENT},${JS_IDENT},"default"\\)`),
-  );
-  const currentWrappers = findAllMatches(
-    ownerRegion,
-    new RegExp(`=>(${JS_IDENT})\\(${JS_IDENT},${JS_IDENT},(?:${JS_IDENT}\\?"conversation":)?"current",${JS_IDENT}\\)`),
-  );
-  return defaultWrites.length === 1 &&
-    defaultWrappers.length === 1 &&
-    currentWrappers.length === 1 &&
-    defaultWrappers[0][1] === currentWrappers[0][1];
+  const ownerRegion = source.slice(Math.max(0, match.index - 15_000), match.index);
+  const writers = [
+    `\\.setDefaultModelConfig\\(${JS_IDENT},${JS_IDENT},${JS_IDENT}\\.profile\\)`,
+    `\\.appServices\\?\\.copilot;[^{}]{0,240}\\.setDefaultModel\\(${JS_IDENT}\\)`,
+    `\\.updateThreadSettingsForNextTurn\\(${JS_IDENT},\\{\\.\\.\\.${JS_IDENT},` +
+      `model:(${JS_IDENT})\\.model,effort:\\1\\.reasoningEffort[,}]`,
+  ];
+  return writers.every((writer) => findAllMatches(ownerRegion, new RegExp(writer)).length === 1);
 }
 
 function validateCopilotModelAndReasoningPersistence(source) {
@@ -123,12 +117,16 @@ function applyCopilotReasoningEffortModelListPatch(source) {
 
 function analyzeCompiledCopilotReasoningEffortUiContract(source) {
   const modelExpression =
-    `${JS_IDENT}\\?\\.find\\(${JS_IDENT}=>\\{let\\{model:${JS_IDENT}\\}=${JS_IDENT};` +
-    `return ${JS_IDENT}\\.model===${JS_IDENT}\\}\\)\\?\\.disabledReason!=null`;
+    `${JS_IDENT}\\?\\.find\\(\\(\\{model:(?<model>${JS_IDENT})\\}\\)=>\\k<model>\\.model===${JS_IDENT}\\)` +
+    `\\?\\.disabledReason!=null`;
+  // The composer reads the auth method once (`nA=nu?.authMethod`) and the
+  // effort gate compares it directly (`t_="copilot"===nA||...`).
   const cleanMatches = findAllMatches(source, new RegExp(
-    `(?<disabled>${JS_IDENT})=(?<host>${JS_IDENT})\\?\\.authMethod==="copilot"\\|\\|` +
+    `(?<disabled>${JS_IDENT})="copilot"===(?<auth>${JS_IDENT})\\|\\|` +
       `(?<modelExpression>${modelExpression})`,
-  ));
+  )).filter((match) => new RegExp(
+    `(?:[,;]|let )${escapeRegExp(match.groups.auth)}=${JS_IDENT}\\?\\.authMethod[,;]`,
+  ).test(source.slice(Math.max(0, match.index - 10_000), match.index)));
   const patchedMatches = findAllMatches(source, new RegExp(
     `(?<disabled>${JS_IDENT})=/\\*${COMPILED_UI_MARKER}\\*/(?<modelExpression>${modelExpression})`,
   ));
@@ -142,8 +140,8 @@ function analyzeCompiledCopilotReasoningEffortUiContract(source) {
     };
   }
 
-  // The combined gate must reach the dropdown through the current direct
-  // `reasoningEffortDisabled=<locked>||<combined>` property in the same composer.
+  // Keep the independent lock in the dropdown prop and verify that the
+  // selected model's disabled state is still consumed alongside it.
   const combinedMatch = combinedMatches[0];
   const after = source.slice(combinedMatch.index + combinedMatch[0].length, combinedMatch.index + 60_000);
   const consumers = findAllMatches(after, new RegExp(

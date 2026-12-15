@@ -9,13 +9,12 @@ const vm = require("node:vm");
 const { spawnSync } = require("node:child_process");
 const { loadLinuxFeaturePatchDescriptors, stageEnabledLinuxFeatureInstall } = require("../../scripts/lib/linux-features.js");
 const {
-  SETTINGS_KEY, BOOT_ONLY_SETTINGS_KEY, ROUTE_URL, applyMainPatch, applySettingsPatch, settingComponent,
+  SETTINGS_KEY, BOOT_ONLY_SETTINGS_KEY, REQUEST_TYPE, RESPONSE_TYPE, applyMainPatch, applySettingsPatch, settingComponent,
   settingsPostSource, codexLinuxStartMinimizedRoute,
   codexLinuxStartMinimizedTrayReady, codexLinuxStartMinimizedAutostart,
   LABEL_IDS, LABEL_TRANSLATIONS, DESCRIPTION_IDS, DESCRIPTION_TRANSLATIONS,
 } = require("./patch.js");
 const { applyAgentWorkspaceMainBridgePatch } = require("../agent-workspace/patch.js");
-const { applyMainBundlePatch: applyReadAloudMainBundlePatch } = require("../read-aloud/patch.js");
 
 // Current signed stable rspack startup and view-message contracts, with
 // Electron services supplied by the harness. This exercises the actual patched
@@ -23,46 +22,37 @@ const { applyMainBundlePatch: applyReadAloudMainBundlePatch } = require("../read
 const windowModeFixture = 'class MessageHandler{' + "setPrimaryWindowMode(e,t){let r=ea.BrowserWindow.fromWebContents(e);if(!r||r.isDestroyed())return;let n=this.windowManager.getPrimaryWindow();if(!n||n.isDestroyed()||n.id!==r.id)return;if(!this.shouldShowPrimaryWindow()&&!r.isVisible())return void r.once(\"show\",()=>this.setPrimaryWindowMode(e,t));let i=\"onboarding\"!==t.mode?null:\"v2\"===t.onboardingVariant?{width:1090,height:760}:{width:560,height:560};if(ra()(this.primaryWindowMode,t)){null!=i&&this.showPrimaryWindow(r);return}if(this.primaryWindowMode=t,null!=i){null==this.primaryWindowRestoreBounds&&(this.primaryWindowRestoreBounds={bounds:r.getNormalBounds(),wasMaximized:r.isMaximized(),wasFullScreen:r.isFullScreen()}),r.isFullScreen()&&r.setFullScreen(!1),r.isMaximized()&&r.unmaximize(),r.setResizable(!0);let e=ea.screen.getDisplayMatching(r.getNormalBounds()).workAreaSize,t=\"win32\"===process.platform?{width:Math.max(0,r.getBounds().width-r.getContentBounds().width),height:Math.max(0,r.getBounds().height-r.getContentBounds().height)}:{width:0,height:0},n={width:e.width-t.width,height:e.height-t.height},s={width:Math.min(i.width,n.width),height:Math.min(i.height,n.height)},a=\"win32\"===process.platform,o=a&&(s.width>=.9*n.width||s.height>=.9*n.height),l=this.windowManager.getPrimaryMinimumSize();r.setMaximizable(a),r.setFullScreenable(!1),r.setMinimumSize(Math.min(l.width,s.width),Math.min(l.height,s.height)),r.setSize(s.width,s.height),o||r.center(),this.showPrimaryWindow(r),o&&r.maximize();return}if(r.setResizable(!0),r.setMaximizable(!0),r.setFullScreenable(!0),this.primaryWindowRestoreBounds){let{bounds:e,wasMaximized:t,wasFullScreen:n}=this.primaryWindowRestoreBounds;this.primaryWindowRestoreBounds=null;let i=this.windowManager.getPrimaryMinimumSize();r.setMinimumSize(i.width,i.height);let s={...e,width:Math.max(e.width,i.width),height:Math.max(e.height,i.height)};r.isMaximized()&&r.unmaximize(),r.setBounds(s),t&&r.maximize(),n&&r.setFullScreen(!0)}this.windowManager.syncPrimaryMinimumSize(),this.showPrimaryWindow(r)}showPrimaryWindow(e){e.isVisible()||(e.show(),e.focus())}" + '}';
 
 function startupFixture() {
-  return windowModeFixture + `class FetchWrapper{options;constructor(e){this.options=e}async handleRequest(e,t){if("/codex/dictation-stream-connect-info"===t.url)return void await this.handleDictationStreamConnectInfoRequest(e,t);throw Error("HTTP requests must use the HTTP fetch service.")}async handleDictationStreamConnectInfoRequest(e,t){this.options.chunkedMessageSender.sendInlineMessageForView(e,{type:"fetch-response",responseType:"success",requestId:t.requestId,status:200,headers:{"content-type":"application/json"},bodyJsonString:"{}"})}cancelRequest(){}}
-class ViewMessageHandler{hostId;windowManager;chunkedMessageSender;fetchWrapper;globalState;constructor(e,t,r){this.fetchWrapper=e,this.globalState=t,this.chunkedMessageSender=r}async handleMessage(e,t){switch(t.type){case"mcp-response":break;case"fetch":await this.fetchWrapper.handleRequest(e,t);break;case"cancel-fetch":this.fetchWrapper.cancelRequest(e,t);break;case"show-diff":break}}}
-class WindowManager{install(F,x){if(x){this.pendingRestoredMaximization=new Set;this.pendingRestoredMaximization.add(F);let e=()=>{F.isDestroyed()||(F.maximize(),this.pendingRestoredMaximization.delete(F))};F.once("ready-to-show",()=>{F.isDestroyed()||(F.isVisible()?e():F.once("show",e))})}}}
+  return windowModeFixture + `class ViewMessageHandler{hostId;windowManager;readyViews;chunkedMessageSender;appServerConnectionRegistry;globalState;constructor(e,t){this.globalState=e,this.chunkedMessageSender=t}async handleMessage(e,t){switch(t.type){case"log-message":case"ready":case"show-settings":case"view-focused":break;case"mcp-request":throw Error(\`"\${t.type}" is not implemented in Electron.\`)}}sendMessageToView(e,t){this.chunkedMessageSender.sendInlineMessageForView(e,t)}}
 function eR7(){return eR5&&eR2?.isReady()===!0}
-async function startup(e={isBackgroundLaunch:false}){let V=await (0,m.O)({moduleDir:__dirname}),unused=0;
-let options={canHideLastWindowToTray:eR7,isRemoteHostedPIPEnabled:noop,shouldShowPrimaryWindow:()=>!e.isBackgroundLaunch};
-let Ke="1"===process.env.CODEX_ELECTRON_START_IN_BACKGROUND,qe=(e,t=!0)=>{if(!t){e.showInactive(),_e.handleInitialWindowVisible();return}e.isMinimized()&&e.restore(),e.show(),_e.handleInitialWindowVisible(),e.focus()},Je=async(e,t)=>{try{U.hotkeyWindowLifecycleManager.hide();let t=U.getPrimaryWindow()??await Ce("/");if(null==t)return;qe(t)}catch(e){throw e}},Ye=async(e,t)=>{let r=await (async(e,t)=>{if(!xe)return null;U.hotkeyWindowLifecycleManager.hide();let n=U.getPrimaryWindow(),r=n??await Ce(e);return null==r?null:(qe(r),r)})(e,t);return r},Qe=()=>setup;(L||"linux"===process.platform)&&Qe();
-let st=We.deepLinks.isWakeOnlyLaunch()&&!eX?null:await U.ensureWindow({background:e.isBackgroundLaunch}),persistenceId=null==st?null:U.windowManager.getPersistenceWindowId(st);st?.once("show",()=>{_e.handleInitialWindowVisible()}),null==st||e.isBackgroundLaunch||qe(st,!Ke);
-e.onInteractiveLaunch=()=>{null==st||st.isDestroyed()||qe(st),noop()};
-let backfill={shouldShow:()=>!e.isBackgroundLaunch&&!We.deepLinks.isWakeOnlyLaunch()},progress={shouldShow:()=>!e.isBackgroundLaunch&&!We.deepLinks.isWakeOnlyLaunch()};
-await beforeFinish?.(Je,Ye,e.onInteractiveLaunch);
-let gt=st;if(null==gt&&(!We.deepLinks.isWakeOnlyLaunch()||eX)?gt=await U.ensureWindow({background:e.isBackgroundLaunch}):gt?.isDestroyed()&&(gt=null),gt){gt!==st&&gt.once("show",()=>{_e.handleInitialWindowVisible()}),gt===st||e.isBackgroundLaunch||qe(gt,!Ke)}
-xe=!0,w(e=>{let n=!1;if(We.deepLinks.queueProcessArgs(e)){n&&Je();return}n?Je():Je({channel:"shortcut"})});
-return {secondInstance:Je,trayOpen:Ye,interactive:e.onInteractiveLaunch,shouldShow:options.shouldShowPrimaryWindow,backfill:backfill.shouldShow,progress:progress.shouldShow};}`;
+async function startup($={isBackgroundLaunch:false}){let ek=m.P(),V=await m.O({moduleDir:__dirname}),unused=0;let quitting=!1;
+let options={canHideLastWindowToTray:eR7,isRemoteHostedPIPEnabled:noop,shouldShowPrimaryWindow:()=>!$.isBackgroundLaunch};
+let ti="1"===process.env.CODEX_ELECTRON_START_IN_BACKGROUND,ts=(e,t=!0)=>{if(!t){e.showInactive(),_e.handleInitialWindowVisible();return}e.isMinimized()&&e.restore(),e.show(),_e.handleInitialWindowVisible(),e.focus()},to=e=>"startup"===e&&$.isBackgroundLaunch?"on-focus":"immediate",ty=()=>setup;(L||"linux"===process.platform)&&ty();
+tu.app.on("activate",()=>{if(!quitting){let e=U.getPrimaryWindow();null!=e&&ts(e)}});
+let st=We.deepLinks.isWakeOnlyLaunch()&&!eX?null:await U.ensureWindow({background:!0,startupScreen:!0,restoreLastRoute:to("startup")}),persistenceId=null==st?null:U.windowManager.getPersistenceWindowId(st);st?.once("show",()=>{_e.handleInitialWindowVisible()});let tF=(e=!0)=>{null==st||st.isDestroyed()||U.windowManager.whenReadyToShow(st,()=>ts(st,e))};$.isBackgroundLaunch||tF(!ti),$.onInteractiveLaunch=tF,noop();
+let interactive=$.onInteractiveLaunch;await beforeFinish?.(interactive,()=>tu.activate());$.onInteractiveLaunch=null;
+return {interactive,activate:()=>tu.activate(),shouldShow:options.shouldShowPrimaryWindow};}`;
 }
 
 function viewMessageHarness(patched, values = new Map()) {
-  const { FetchWrapper, ViewMessageHandler } = new Function("require", "process",
-    `${patched};return{FetchWrapper,ViewMessageHandler};`)(require, { platform: "linux", env: {} });
-  const responses = [], forwarded = [];
+  const { ViewMessageHandler } = new Function("require", "process",
+    `${patched};return{ViewMessageHandler};`)(require, { platform: "linux", env: {} });
+  const responses = [];
   const sender = { sendInlineMessageForView: (webContents, message) => responses.push({ webContents, message }) };
-  const wrapper = new FetchWrapper({ chunkedMessageSender: sender });
-  const handleRequest = wrapper.handleRequest.bind(wrapper);
-  wrapper.handleRequest = async (webContents, request) => { forwarded.push(request.url); return handleRequest(webContents, request); };
   const globalState = { get: key => values.get(key), set: (key, value) => values.set(key, value) };
-  const handler = new ViewMessageHandler(wrapper, globalState, sender);
+  const handler = new ViewMessageHandler(globalState, sender);
   let serial = 0;
-  const request = async (body, url = ROUTE_URL) => {
+  const request = async (body, type = REQUEST_TYPE) => {
     const requestId = `request-${++serial}`, webContents = { id: serial };
-    await handler.handleMessage(webContents, { type: "fetch", requestId, method: "POST", url,
-      body: typeof body === "string" ? body : JSON.stringify(body) });
+    await handler.handleMessage(webContents, { type, requestId, body: typeof body === "string" ? body : JSON.stringify(body) });
     const response = responses.find(entry => entry.message.requestId === requestId);
-    assert.equal(response?.webContents, webContents);
+    if (response == null) return null;
+    assert.equal(response.webContents, webContents);
     return JSON.parse(JSON.stringify(response.message));
   };
-  return { request, values, forwarded };
+  return { request, values, responses };
 }
 
-const success = body => ({ type: "fetch-response", responseType: "success", status: 200,
-  headers: { "content-type": "application/json" }, bodyJsonString: JSON.stringify(body) });
+const success = body => ({ type: RESPONSE_TYPE, responseType: "success", bodyJsonString: JSON.stringify(body) });
 
 test("main patch answers only the owned preference route in the view-message handler", async () => {
   const patched = applyMainPatch(startupFixture());
@@ -81,15 +71,16 @@ test("main patch answers only the owned preference route in the view-message han
     ["{", /Invalid start minimized to tray request/],
   ]) {
     const response = await harness.request(body);
+    assert.equal(response.type, RESPONSE_TYPE);
     assert.equal(response.responseType, "error");
-    assert.equal(response.status, 500);
     assert.match(response.error, error);
   }
   assert.equal(harness.values.has("setting"), false);
-  assert.deepEqual(harness.forwarded, []);
-  const dictation = await harness.request({}, "/codex/dictation-stream-connect-info");
-  assert.equal(dictation.responseType, "success");
-  assert.deepEqual(harness.forwarded, ["/codex/dictation-stream-connect-info"]);
+  // Upstream view messages keep their own handling and get no route answer.
+  const answered = harness.responses.length;
+  assert.equal(await harness.request({ action: "get", key: SETTINGS_KEY }, "view-focused"), null);
+  await assert.rejects(harness.request({ action: "get", key: SETTINGS_KEY }, "mcp-request"), /not implemented in Electron/);
+  assert.equal(harness.responses.length, answered);
 });
 
 function permutations(items) {
@@ -98,16 +89,16 @@ function permutations(items) {
 }
 
 // account-switcher shape: a helper declaring its own class is injected into a
-// view-message handler method ahead of the "fetch" case, so the nearest
+// view-message handler method ahead of the message switch, so the nearest
 // "class " keyword no longer names the handler.
 function injectHandlerHelperClass(source) {
   const helper = "this.codexLinuxFixtureHelper??=(function(){class SwitcherError extends Error{}return SwitcherError})();";
   return source.includes(helper) ? source : source.replace("async handleMessage(e,t){", `async handleMessage(e,t){${helper}`);
 }
 
-test("the preference route composes with other Linux fetch routes and handler helpers in every patch order", async () => {
-  const patches = [applyMainPatch, applyReadAloudMainBundlePatch, applyAgentWorkspaceMainBridgePatch, injectHandlerHelperClass];
-  for (const order of permutations([0, 1, 2, 3])) {
+test("the preference route composes with other Linux view-message routes and handler helpers in every patch order", async () => {
+  const patches = [applyMainPatch, applyAgentWorkspaceMainBridgePatch, injectHandlerHelperClass];
+  for (const order of permutations([0, 1, 2])) {
     const apply = source => order.reduce((current, index) => {
       const result = captureWarnings(() => patches[index](current));
       assert.deepEqual(result.warnings, [], `${order.join()}: ${index}`);
@@ -115,7 +106,7 @@ test("the preference route composes with other Linux fetch routes and handler he
     }, source);
     const patched = apply(startupFixture());
     assert.equal(apply(patched), patched, order.join());
-    for (const marker of ["/*codex-linux-start-minimized-to-tray-route*/", "/*codex-linux-read-aloud-route*/", "/*codex-linux-agent-workspace-route*/"]) {
+    for (const marker of ["/*codex-linux-start-minimized-to-tray-route*/", "/*codex-linux-agent-workspace-route*/"]) {
       assert.equal(patched.split(marker).length, 2, `${order.join()}: ${marker}`);
     }
     const harness = viewMessageHarness(patched);
@@ -124,20 +115,75 @@ test("the preference route composes with other Linux fetch routes and handler he
   }
 });
 
-test("main patch fails closed when the fetch route owner is missing, duplicated or unrecognized", () => {
+test("main patch fails closed when the view-message route owner is missing, duplicated or unrecognized", () => {
   const source = startupFixture();
-  const forward = 'case"fetch":await this.fetchWrapper.handleRequest(e,t);break;case"cancel-fetch":';
+  const head = 'async handleMessage(e,t){switch(t.type){';
   for (const drift of [
-    source.replace(forward, 'case"fetch":await this.fetchWrapper.handleRequest(e,t);break;case"other":'),
-    source + `class OtherHandler{fetchWrapper;globalState;chunkedMessageSender;handle(e,t){switch(t.type){${forward}}}}`,
-    source.replace("fetchWrapper;globalState;", "fetchWrapper;"),
-    source.replace(forward, 'case"fetch":log(t);await this.fetchWrapper.handleRequest(e,t);break;case"cancel-fetch":'),
+    source.replace('case"show-settings":', 'case"other":'),
+    source + `class OtherHandler{chunkedMessageSender;appServerConnectionRegistry;globalState;async handleMessage(e,t){switch(t.type){case"ready":case"show-settings":case"view-focused":}}}`,
+    source.replace("appServerConnectionRegistry;globalState;", "globalState;"),
+    source.replace(head, 'async handleMessage(e,t){switch(t.kind){'),
+    source.replace(head, 'async handleMessage(e,t){switch(e.mode){}switch(t.type){'),
+    source.replace(head, `${head}case"${REQUEST_TYPE}":break;`),
   ]) {
     const result = captureWarnings(() => applyMainPatch(drift));
     assert.equal(result.value, drift);
-    assert.deepEqual(result.warnings, ["WARN: Start minimized to tray fetch route owner missing or ambiguous"]);
+    assert.deepEqual(result.warnings, ["WARN: Start minimized to tray view-message route owner missing or ambiguous"]);
   }
 });
+
+
+function startStartup({ preference = true, onlyOnBoot = false, env = {}, cgroup = "0::/user.slice/app.slice/app-codex.scope\n", platform = "linux", argv = ["ChatGPT"], ready = true, setup = Promise.resolve(), beforeFinish = null, background = false, upstreamBackground = false } = {}) {
+  const calls = [];
+  let visible = false, primary = null;
+  const mockWindow = {
+    show: () => { calls.push("show"); visible = true; }, showInactive: () => { calls.push("showInactive"); visible = true; },
+    focus: () => calls.push("focus"), restore: () => calls.push("restore"),
+    isDestroyed: () => false, isMinimized: () => false, isVisible: () => visible, once: () => {},
+  };
+  const U = {
+    windowManager: {
+      getPersistenceWindowId: () => "primary",
+      whenReadyToShow: (window, callback) => { if (!window.isVisible()) callback(); },
+    },
+    getPrimaryWindow: () => primary,
+    ensureWindow: async ({ background: hidden, startupScreen }) => {
+      assert.equal(hidden, true);
+      assert.equal(startupScreen, true);
+      primary = mockWindow;
+      return primary;
+    },
+  };
+  const tu = { app: { on: (name, callback) => { assert.equal(name, "activate"); tu.activate = callback; } } };
+  const context = {
+    process: { platform, argv, env: { ...env, CODEX_ELECTRON_START_IN_BACKGROUND: background ? "1" : "0" } },
+    m: { P: () => ({}), O: async () => ({ globalState: { getStored: key => {
+      if (key === SETTINGS_KEY) return preference;
+      assert.equal(key, BOOT_ONLY_SETTINGS_KEY); return onlyOnBoot;
+    } } }) },
+    require: name => { assert.equal(name, "node:fs"); return { readFileSync: (file, encoding) => {
+      assert.equal(file, "/proc/self/cgroup"); assert.equal(encoding, "utf8");
+      if (cgroup instanceof Error) throw cgroup;
+      return cgroup;
+    } }; },
+    U, tu, eR5: true, eR2: { isReady: () => ready }, setup, beforeFinish, launch: { isBackgroundLaunch: upstreamBackground },
+    We: { deepLinks: { isWakeOnlyLaunch: () => false } }, eX: false,
+    L: platform === "win32", noop: () => {}, __dirname: "/bundle",
+    _e: { handleInitialWindowVisible: () => calls.push("attribution") },
+    setTimeout, clearTimeout,
+  };
+  const patched = applyMainPatch(startupFixture());
+  assert.notEqual(patched, startupFixture());
+  const running = vm.runInNewContext(`${patched};startup(launch)`, context);
+  return { calls, running, tu, windowManager: U.windowManager };
+}
+
+async function runStartup(options) {
+  const { running, ...rest } = startStartup(options);
+  return { ...rest, handlers: await running };
+}
+
+const visibleStart = ["show", "attribution", "focus"];
 
 test("main patch requires the current persisted startup-window contract", () => {
   const source = startupFixture();
@@ -147,70 +193,27 @@ test("main patch requires the current persisted startup-window contract", () => 
   assert.deepEqual(result.warnings, ["WARN: Start minimized to tray startup contract missing or ambiguous"]);
 });
 
-async function runStartup({ preference = true, onlyOnBoot = false, env = {}, cgroup = "0::/user.slice/app.slice/app-codex.scope\n", platform = "linux", argv = ["ChatGPT"], ready = true, existing = false, setup = Promise.resolve(), beforeFinish = null, background = false, upstreamBackground = false } = {}) {
-  const calls = [];
-  const mockWindow = {
-    show: () => calls.push("show"), showInactive: () => calls.push("showInactive"),
-    focus: () => calls.push("focus"), restore: () => calls.push("restore"),
-    isDestroyed: () => false, isMinimized: () => false, once: () => {},
-  };
-  let primary = existing ? mockWindow : null;
-  const U = {
-    windowManager: { getPersistenceWindowId: () => "primary" },
-    getPrimaryWindow: () => primary,
-    ensureWindow: async ({background = false} = {}) => {
-      if (primary && !background) { primary.show(); primary.focus(); }
-      else primary = mockWindow;
-      return primary;
-    },
-    hotkeyWindowLifecycleManager: { hide: () => calls.push("hideHotkey") },
-  };
-  const context = {
-    process: { platform, argv, env: { ...env, CODEX_ELECTRON_START_IN_BACKGROUND: background ? "1" : "0" } },
-    m: { O: async () => ({ globalState: { getStored: key => {
-      if (key === SETTINGS_KEY) return preference;
-      assert.equal(key, BOOT_ONLY_SETTINGS_KEY); return onlyOnBoot;
-    } } }) },
-    require: name => { assert.equal(name, "node:fs"); return { readFileSync: (file, encoding) => {
-      assert.equal(file, "/proc/self/cgroup"); assert.equal(encoding, "utf8");
-      if (cgroup instanceof Error) throw cgroup;
-      return cgroup;
-    } }; },
-    U, eR5: true, eR2: { isReady: () => ready }, setup, beforeFinish, launch: { isBackgroundLaunch: upstreamBackground },
-    We: { deepLinks: { isWakeOnlyLaunch: () => false, queueProcessArgs: () => true } }, eX: false,
-    L: platform === "win32", xe: false, noop: () => {}, __dirname: "/bundle",
-    Ce: async () => mockWindow, _e: { handleInitialWindowVisible: () => calls.push("attribution") },
-    setTimeout, clearTimeout,
-    w: callback => { context.secondInstanceArgs = callback; },
-  };
-  const patched = applyMainPatch(startupFixture());
-  assert.notEqual(patched, startupFixture());
-  const handlers = await vm.runInNewContext(`${patched};startup(launch)`, context);
-  return { calls, handlers, secondInstanceArgs: context.secondInstanceArgs };
-}
-
-test("hidden cold launch avoids show/focus and attribution, even with an existing window", async () => {
-  for (const existing of [false, true]) {
-    const { calls, handlers } = await runStartup({ existing });
-    assert.deepEqual(calls, []);
-    await handlers.trayOpen("/", {});
-    assert.deepEqual(calls, ["hideHotkey", "show", "attribution", "focus"]);
-  }
+test("hidden cold launch avoids show/focus and attribution until the interactive launch reveal", async () => {
+  const { calls, handlers, windowManager } = await runStartup();
+  assert.deepEqual(calls, []);
+  assert.equal(windowManager.codexLinuxStartMinimized, true);
+  assert.equal(handlers.shouldShow(), false);
+  handlers.interactive();
+  assert.deepEqual(calls, visibleStart);
+  assert.equal(windowManager.codexLinuxStartMinimized, false);
+  assert.equal(handlers.shouldShow(), true);
+  const visible = await runStartup({ preference: false });
+  assert.deepEqual(visible.calls, visibleStart);
+  assert.equal(visible.windowManager.codexLinuxStartMinimized, false);
+  assert.equal(visible.handlers.shouldShow(), true);
 });
 
-test("current background guards suppress progress windows until interactive activation", async () => {
-  const hidden = await runStartup();
-  for (const guard of [hidden.handlers.shouldShow, hidden.handlers.backfill, hidden.handlers.progress]) {
-    assert.equal(guard(), false);
-  }
-  hidden.handlers.interactive();
-  assert.deepEqual(hidden.calls, ["show", "attribution", "focus"]);
-  for (const guard of [hidden.handlers.shouldShow, hidden.handlers.backfill, hidden.handlers.progress]) {
-    assert.equal(guard(), true);
-  }
-  const visible = await runStartup({ preference: false });
-  assert.equal(visible.handlers.shouldShow(), true);
-  assert.equal(visible.handlers.progress(), true);
+test("app activation clears the hidden decision and reveals through the upstream handler", async () => {
+  const { calls, handlers, windowManager } = await runStartup();
+  handlers.activate();
+  assert.deepEqual(calls, visibleStart);
+  assert.equal(windowManager.codexLinuxStartMinimized, false);
+  assert.equal(handlers.shouldShow(), true);
 });
 
 test("upstream background-launch state remains independent from the feature preference", async () => {
@@ -218,18 +221,11 @@ test("upstream background-launch state remains independent from the feature pref
     const background = await runStartup({ preference, upstreamBackground: true });
     assert.deepEqual(background.calls, []);
     assert.equal(background.handlers.shouldShow(), false);
-    await background.handlers.secondInstance();
-    assert.deepEqual(background.calls, ["hideHotkey", "show", "attribution", "focus"]);
+    background.handlers.interactive();
+    assert.deepEqual(background.calls, visibleStart);
     // Clearing our preference decision cannot rewrite upstream launch state.
     assert.equal(background.handlers.shouldShow(), false);
-    assert.equal(background.handlers.backfill(), false);
   }
-});
-
-test("second launch reveals the hidden window through the upstream handler", async () => {
-  const { calls, handlers } = await runStartup();
-  await handlers.secondInstance();
-  assert.deepEqual(calls, ["hideHotkey", "show", "attribution", "focus"]);
 });
 
 test("an explicit desktop New Window launch opens visibly with tray startup enabled", async () => {
@@ -237,13 +233,13 @@ test("an explicit desktop New Window launch opens visibly with tray startup enab
   const regular = await runStartup({ argv });
   const autostart = await runStartup({ onlyOnBoot: true, argv: [...argv, "--codex-autostart"] });
   for (const { calls } of [regular, autostart]) {
-    assert.deepEqual(calls, ["show", "attribution", "focus"]);
+    assert.deepEqual(calls, visibleStart);
   }
 });
 
 test("boot-only works independently, overrides all-starts preference, and leaves manual starts visible", async () => {
   for (const preference of [true, false, null]) {
-    assert.deepEqual((await runStartup({ preference, onlyOnBoot: true })).calls, ["show", "attribution", "focus"]);
+    assert.deepEqual((await runStartup({ preference, onlyOnBoot: true })).calls, visibleStart);
     for (const marker of [
       { argv: ["ChatGPT", "--codex-autostart", "--ozone-platform=wayland"] },
       { env: { DESKTOP_AUTOSTART_ID: "session-client" } },
@@ -252,8 +248,8 @@ test("boot-only works independently, overrides all-starts preference, and leaves
     ]) {
       const hidden = await runStartup({ preference, onlyOnBoot: true, ...marker });
       assert.deepEqual(hidden.calls, []);
-      await hidden.handlers.secondInstance();
-      assert.deepEqual(hidden.calls, ["hideHotkey", "show", "attribution", "focus"]);
+      hidden.handlers.interactive();
+      assert.deepEqual(hidden.calls, visibleStart);
     }
   }
 });
@@ -261,16 +257,17 @@ test("boot-only works independently, overrides all-starts preference, and leaves
 test("boot-only still falls back on unavailable tray, reveals on activation, and respects files and deep links", async () => {
   const options = { onlyOnBoot: true, preference: false, argv: ["ChatGPT", "--codex-autostart"] };
   const tray = await runStartup(options);
-  await tray.handlers.trayOpen("/", {});
-  assert.deepEqual(tray.calls, ["hideHotkey", "show", "attribution", "focus"]);
+  assert.deepEqual(tray.calls, []);
+  tray.handlers.activate();
+  assert.deepEqual(tray.calls, visibleStart);
   for (const overrides of [
     { ready: false }, { platform: "win32" },
     { argv: [...options.argv, "codex://threads/123"] },
     { argv: [...options.argv, "/home/user/file.txt"] },
     { argv: ["ChatGPT"], cgroup: Error("unavailable") },
-  ]) assert.deepEqual((await runStartup({ ...options, ...overrides })).calls, ["show", "attribution", "focus"]);
+  ]) assert.deepEqual((await runStartup({ ...options, ...overrides })).calls, visibleStart);
   for (const onlyOnBoot of [false, null, "true"]) {
-    assert.deepEqual((await runStartup({ ...options, onlyOnBoot })).calls, ["show", "attribution", "focus"]);
+    assert.deepEqual((await runStartup({ ...options, onlyOnBoot })).calls, visibleStart);
   }
 });
 
@@ -360,36 +357,14 @@ test("the standard launcher forwards automatic and explicit login markers withou
   }
 });
 
-test("a queued second-instance deep link also reveals the hidden window", async () => {
-  const { calls, secondInstanceArgs } = await runStartup();
-  secondInstanceArgs(["ChatGPT", "codex://threads/123"]);
-  assert.deepEqual(calls, ["hideHotkey", "show", "attribution", "focus"]);
-  const normal = await runStartup({ preference: false });
-  normal.secondInstanceArgs(["ChatGPT", "codex://threads/123"]);
-  assert.deepEqual(normal.calls, ["show", "attribution", "focus"]);
-});
-
-test("tray and second-instance activation reveal an existing hidden window before host readiness", async () => {
-  for (const activate of [(second) => second(), (_, tray) => tray("/", {})]) {
-    const { calls } = await runStartup({ beforeFinish: activate });
-    assert.deepEqual(calls, ["hideHotkey", "show", "attribution", "focus"]);
+test("interactive launch and app activation before host readiness reveal the hidden window once", async () => {
+  for (const activate of [(interactive) => interactive(), (_, activation) => activation()]) {
+    const { calls, windowManager } = await runStartup({ beforeFinish: activate });
+    assert.deepEqual(calls, visibleStart);
+    assert.equal(windowManager.codexLinuxStartMinimized, false);
   }
-  const { calls } = await runStartup({ preference: false, beforeFinish: (second) => second() });
-  assert.deepEqual(calls, ["show", "attribution", "focus", "hideHotkey", "show", "attribution", "focus"]);
-});
-
-test("saved maximization waits for explicit reveal instead of showing a hidden startup window", () => {
-  const Manager = vm.runInNewContext(`${applyMainPatch(startupFixture())};WindowManager`, {setTimeout,clearTimeout});
-  for (const hidden of [true, false]) {
-    const events = new Map(), calls = [];
-    const window = { once: (name, callback) => events.set(name, callback), isDestroyed:()=>false,
-      isVisible:()=>!hidden, maximize:()=>calls.push("maximize") };
-    const manager = new Manager();
-    manager.install(window, true);
-    events.get("ready-to-show")();
-    assert.deepEqual(calls, hidden ? [] : ["maximize"]);
-    if (hidden) { events.get("show")(); assert.deepEqual(calls, ["maximize"]); }
-  }
+  const { calls } = await runStartup({ preference: false, beforeFinish: (interactive) => interactive() });
+  assert.deepEqual(calls, visibleStart);
 });
 
 function windowModeHarness(hidden, initiallyVisible = !hidden) {
@@ -493,23 +468,17 @@ test("failed or unavailable tray leaves the window visible", async () => {
 });
 
 test("activation during startup cancels the hidden decision before final reveal", async () => {
-  // A second-instance activation arrives while asynchronous tray setup waits.
-  let activate;
+  // An app activation arrives while asynchronous tray setup is still pending.
   let finishTray;
   const setup = new Promise(resolve => { finishTray = resolve; });
-  const patched = applyMainPatch(startupFixture()).replace("let codexLinuxStartMinimizedTraySetup=", "activate=()=>Je();let codexLinuxStartMinimizedTraySetup=");
-  const calls = [];
-  const window = { show:()=>calls.push("show"), focus:()=>{}, isMinimized:()=>false, isDestroyed:()=>false, once(){} };
-  const context = { process:{platform:"linux",argv:["ChatGPT"],env:{}},m:{O:async()=>({globalState:{getStored:key=>key===SETTINGS_KEY}})},
-    U:{windowManager:{getPersistenceWindowId:()=>"primary"},ensureWindow:async()=>window,getPrimaryWindow:()=>null,hotkeyWindowLifecycleManager:{hide(){}}},
-    eR5:true,eR2:{isReady:()=>true},We:{deepLinks:{isWakeOnlyLaunch:()=>false,queueProcessArgs:()=>true}},eX:false,L:false,xe:false,setup,Ce:async()=>null,noop(){},__dirname:"/",_e:{handleInitialWindowVisible(){}},
-    setTimeout,clearTimeout,beforeFinish:null,w(){},set activate(value){activate=value;} };
-  const running = vm.runInNewContext(`${patched};startup()`,context);
-  await new Promise(resolve=>setImmediate(resolve));
-  await activate();
+  const { calls, running, tu, windowManager } = startStartup({ setup });
+  await new Promise(resolve => setImmediate(resolve));
+  tu.activate();
   finishTray();
-  await running;
-  assert.deepEqual(calls,["show"]);
+  const handlers = await running;
+  assert.deepEqual(calls, visibleStart);
+  assert.equal(windowManager.codexLinuxStartMinimized, false);
+  assert.equal(handlers.shouldShow(), true);
 });
 
 test("tray wait is bounded and clears the timer on success or failure", async () => {
@@ -529,23 +498,29 @@ test("main patch is idempotent, preserves aliases, and fails closed on absent/am
   const reapplied = captureWarnings(() => applyMainPatch(patched));
   assert.equal(reapplied.value, patched);
   assert.deepEqual(reapplied.warnings, []);
-  const renamed = source.replaceAll("Ke", "bgAlias").replaceAll("qe", "showAlias").replaceAll("U.", "serviceAlias.");
-  assert.notEqual(applyMainPatch(renamed), renamed);
+  const renamed = source.replaceAll("tF", "revealAlias").replaceAll("U.", "serviceAlias.")
+    .replaceAll("$.", "launchAlias.").replace("startup($=", "startup(launchAlias=");
+  const renamedPatch = captureWarnings(() => applyMainPatch(renamed));
+  assert.notEqual(renamedPatch.value, renamed);
+  assert.deepEqual(renamedPatch.warnings, []);
+  assert.equal(applyMainPatch(renamedPatch.value), renamedPatch.value);
   for (const drift of [source + source, patched + source, patched + patched,
     patched.replace("if(this.windowManager.codexLinuxStartMinimized===!0", "if(this.windowManager.codexLinuxStartMinimized===!1"),
     patched.replace("codexLinuxStartMinimizedPreference(V.globalState)", "codexLinuxStartMinimizedPreference(other.globalState)"),
     patched.replace("only-on-boot", "changed-boot-key"),
     patched.replace("codexLinuxStartMinimized=!1;", "codexLinuxStartMinimized=!0;"),
-    patched.replace("e.onInteractiveLaunch=()=>{", "e.onInteractiveLaunch=()=>{};changed=()=>{"),
-    source + "e.isBackgroundLaunch;",
-    source.replace("CODEX_ELECTRON_START_IN_BACKGROUND", "CHANGED"),
-    source.replace("canHideLastWindowToTray", "changed"), source.replace("gt===st||", "gt!==st||"),
-    source.replace("moduleDir:__dirname", "moduleDir:changed"), source.replace("Ye=async", "Ye=changed"),
+    patched.replace("$.onInteractiveLaunch=()=>{", "$.onInteractiveLaunch=()=>{};changed=()=>{"),
+    source + "shouldShowPrimaryWindow:()=>!$.isBackgroundLaunch",
+    source.replace("canHideLastWindowToTray", "changed"),
+    source.replace("moduleDir:__dirname", "moduleDir:changed"),
+    source.replace("let ek=m.P(),", "let "),
+    source.replace('restoreLastRoute:to("startup")', 'restoreLastRoute:to("other")'),
+    source.replace("startupScreen:!0,", ""),
+    source.replace(",$.onInteractiveLaunch=tF", ",$.onInteractiveLaunch=other"),
+    source.replace('tu.app.on("activate",()=>{if(!quitting){', 'tu.app.on("activate",()=>{{'),
+    source.replace(';(L||"linux"===process.platform)&&ty();', ";ty();"),
     source.replace("setPrimaryWindowMode(e,t){", "setPrimaryWindowMode(e,other){"),
-    source.replace("this.windowManager.syncPrimaryMinimumSize()", "this.windowManager.changed()"),
-    source.replace("F.isVisible()?e()", "F.isVisible()?changed()"),
-    source.replace("shouldShow:()=>!e.isBackgroundLaunch", "shouldShow:()=>false"),
-    source.replace("if(!this.shouldShowPrimaryWindow()", "if(this.shouldShowPrimaryWindow()")]) {
+    source.replace("shouldShowPrimaryWindow:()=>!$.isBackgroundLaunch", "shouldShowPrimaryWindow:()=>!0")]) {
     const result = captureWarnings(() => applyMainPatch(drift));
     assert.equal(result.value, drift);
     assert.equal(result.warnings.length, 1);
@@ -559,8 +534,8 @@ test("partial startup declarations are rejected before inserting another feature
     "codexLinuxStartMinimizedPreferences={},codexLinuxStartMinimized=!0,",
     "codexLinuxStartMinimizedRequested=!0,",
   ]) {
-    const partial = source.replace("let V=await (0,m.O)({moduleDir:__dirname}),",
-      `let V=await (0,m.O)({moduleDir:__dirname}),${declaration}`);
+    const partial = source.replace("V=await m.O({moduleDir:__dirname}),",
+      `V=await m.O({moduleDir:__dirname}),${declaration}`);
     const result = captureWarnings(() => applyMainPatch(partial));
     assert.equal(result.value, partial);
     assert.deepEqual(result.warnings, ["WARN: Start minimized to tray patched startup contract missing or ambiguous"]);
@@ -568,7 +543,7 @@ test("partial startup declarations are rejected before inserting another feature
   }
 });
 
-test("complete patched startup validates renderer replay, readiness and each activation reset", () => {
+test("complete patched startup validates renderer replay, readiness, tray setup and each activation reset", () => {
   const patched = applyMainPatch(startupFixture());
   const replacements = [
     ["pending.mode=t;return", "return"],
@@ -577,16 +552,17 @@ test("complete patched startup validates renderer replay, readiness and each act
     ["if(this.codexLinuxStartMinimizedWindowMode?.window===r)this.codexLinuxStartMinimizedWindowMode=null", "this.codexLinuxStartMinimizedWindowMode=null"],
     ["U.windowManager.codexLinuxStartMinimized=codexLinuxStartMinimized;", ""],
     ["codexLinuxStartMinimized=codexLinuxStartMinimized&&ready", "codexLinuxStartMinimized=ready"],
-    ["if(!xe&&(!codexLinuxStartMinimizedRequested||U.getPrimaryWindow()==null))", "if(!xe)"],
-    ["(n||codexLinuxStartMinimizedRequested)&&Je()", "n&&Je()"],
+    ["shouldShowPrimaryWindow:()=>!($.isBackgroundLaunch||codexLinuxStartMinimized)", "shouldShowPrimaryWindow:()=>!($.isBackgroundLaunch)"],
+    ['codexLinuxStartMinimizedTraySetup=(L||"linux"===process.platform)?ty():null', "codexLinuxStartMinimizedTraySetup=ty()"],
+    ["($.isBackgroundLaunch||codexLinuxStartMinimized)||tF(!ti)", "$.isBackgroundLaunch||tF(!ti)"],
   ];
   const partials = replacements.map(([needle, replacement]) => {
     assert.equal(patched.split(needle).length, 2, needle);
-    return patched.replace(needle, replacement);
+    return patched.replace(needle, () => replacement);
   });
   const clear = "codexLinuxStartMinimized=!1;U.windowManager.codexLinuxStartMinimized=!1;";
   const resets = [...patched.matchAll(new RegExp(clear.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"))];
-  assert.equal(resets.length, 3);
+  assert.equal(resets.length, 2);
   for (const reset of resets) {
     partials.push(patched.slice(0, reset.index) + "codexLinuxStartMinimized=!1;" + patched.slice(reset.index + clear.length));
   }
@@ -595,7 +571,7 @@ test("complete patched startup validates renderer replay, readiness and each act
     assert.equal(result.value, partial);
     assert.deepEqual(result.warnings, ["WARN: Start minimized to tray patched startup contract missing or ambiguous"]);
   }
-  const renamed = patched.replaceAll("U.", "serviceAlias.").replaceAll("qe", "showAlias");
+  const renamed = patched.replaceAll("U.", "serviceAlias.").replaceAll("tF", "revealAlias");
   const valid = captureWarnings(() => applyMainPatch(renamed));
   assert.equal(valid.value, renamed);
   assert.deepEqual(valid.warnings, []);
@@ -606,7 +582,7 @@ test("complete patched startup validates renderer replay, readiness and each act
 function settingsFixture() {
   return 'export const __rspack_esm_id=572868;export const __rspack_esm_ids=[572868];export const __webpack_modules__={' +
     'G3wX(e,t,a){let s;a.d(t,{GeneralSettings:()=>aR});var n=a("ABep"),r=a("QosV"),m=a("zd8w"),x=a("oyxz"),b=a("Wf1j"),ed=a("iRMi"),F=a("RxZZ"),f=a("DBCl"),N=a("F0xz"),P=a("AWNZ");' +
-    'function aJ(e){let t,a,s,i,o,l,c=(0,r.c)(15),{appName:d}=e,h=(0,b.A)(),{platform:p}=(0,ed.V)(),m=(0,F.iK)(f.U6S.macMenuBarEnabled);if("macOS"!==p)return null;' +
+    'function aJ(e){let t,a,s,i,o,l,c=(0,r.c)(15),{appName:d}=e,h=b.A(),{platform:p}=ed.V(),m=F.iK(f.U6S.macMenuBarEnabled);if("macOS"!==p)return null;' +
     't=(0,n.jsx)(x.A,{id:"settings.general.macMenuBar.label"}),a=(0,n.jsx)(x.A,{id:"settings.general.macMenuBar.description",values:{appName:d}});let y=!1!==m;' +
     'i=h.formatMessage({id:"settings.general.macMenuBar.ariaLabel",defaultMessage:"Show {appName} in the menu bar"},{appName:d}),o=(0,n.jsx)(N.l,{checked:y,onChange:s,ariaLabel:i}),l=(0,n.jsx)(P.ic,{entry:f.setting,description:a,control:o});return l}' +
     'function a1(){let[e,t]=(0,m.useState)(!1);return e}' +
@@ -622,7 +598,7 @@ test("settings contract rejects the retired label-based row", () => {
 
 function localeLoaderFixture(locales) {
   const entries = locales.map((locale, index) =>
-    `"../locales/${locale}.json":function(){return i.e(${700000 + index}).then(i.t.bind(i,"cat${index}",19))}`);
+    `"../locales/${locale}.json":function(){return i.e(${700000 + index}).then(()=>i("cat${index}"))}`);
   return `export const __rspack_esm_id=496175;export const __webpack_modules__={Loc1(e,t,i){e.exports={${entries.join(",")}}}};`;
 }
 
@@ -748,9 +724,10 @@ test("the settings client posts through the view bridge and resolves only its ow
   assert.equal(harness.dispatched[0].type, "codex-message-from-view");
   assert.equal(harness.dispatched[0].__codexForwardedViaBridge, true);
   const [payload] = harness.sent;
-  assert.deepEqual({ ...payload, requestId: null }, { type: "fetch", requestId: null, method: "POST", url: ROUTE_URL,
+  assert.deepEqual({ ...payload, requestId: null }, { type: REQUEST_TYPE, requestId: null,
     body: JSON.stringify({ action: "set", key: SETTINGS_KEY, value: true }) });
-  harness.deliver({ type: "fetch-response", responseType: "success", requestId: "other", bodyJsonString: "{}" });
+  harness.deliver({ type: RESPONSE_TYPE, responseType: "success", requestId: "other", bodyJsonString: "{}" });
+  harness.deliver({ type: "fetch-response", responseType: "success", requestId: payload.requestId, bodyJsonString: "{}" });
   codexLinuxStartMinimizedRoute(payload, { get: key => values.get(key), set: (key, value) => values.set(key, value) }, harness.deliver);
   assert.deepEqual(await pending, { success: true });
   assert.equal(values.get(SETTINGS_KEY), true);
@@ -770,7 +747,7 @@ test("the settings client times out and forgets an unanswered request", async ()
   assert.equal(scheduled.length, 1);
   scheduled[0]();
   await assert.rejects(pending, /Timed out/);
-  harness.deliver({ type: "fetch-response", responseType: "success", requestId: harness.sent[0].requestId, bodyJsonString: "{}" });
+  harness.deliver({ type: RESPONSE_TYPE, responseType: "success", requestId: harness.sent[0].requestId, bodyJsonString: "{}" });
 });
 
 function componentHarness(post, bootOnly = false, platform = "linux", messages = {}) {
@@ -947,7 +924,7 @@ test(
     const buildDir = path.join(process.env.CODEX_SIGNED_EXTRACTED_APP, ".vite", "build");
     const descriptor = (feature, id) => require(`../${feature}/patch.js`).descriptors.find(entry => entry.id === id);
     // account-switcher injects helpers declaring their own classes into the
-    // view-message handler; Chronicle and Read aloud route inside the fetch wrapper.
+    // view-message handler; Chronicle and Read aloud patch the same chunk.
     const patches = [
       descriptor("account-switcher", "account-switcher-main"),
       descriptor("agent-workspace", "main-bridge"),
@@ -955,11 +932,10 @@ test(
       descriptor("read-aloud", "main-handler"),
       descriptor("start-minimized-to-tray", "startup"),
     ];
-    const markers = ["start-minimized-to-tray", "agent-workspace", "chronicle-skysight", "read-aloud"]
-      .map(id => `/*codex-linux-${id}-route*/`);
+    const markers = ["start-minimized-to-tray", "agent-workspace"].map(id => `/*codex-linux-${id}-route*/`);
     const owners = fs.readdirSync(buildDir).filter(name => /^early-bootstrap(?:-\d+-[0-9a-f]{16})?\.js$/.test(name))
       .map(name => ({ name, source: fs.readFileSync(path.join(buildDir, name), "utf8") }))
-      .filter(({ source }) => source.includes('case"fetch":await this.fetchWrapper.handleRequest('));
+      .filter(({ source }) => source.includes("createHttpFetchService("));
     assert.equal(owners.length, 1);
     const [{ name, source }] = owners;
     for (const order of [patches, [...patches].reverse()]) {

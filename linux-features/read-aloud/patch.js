@@ -15,11 +15,15 @@ const HELPER_MARKER = "codexLinuxReadAloudClick";
 const SETUP_MARKER = "codexLinuxReadAloudSetup";
 const SETTINGS_MOUNT_MARKER = "codexLinuxReadAloudMountSettings";
 const HANDLER_NAME = "linux-read-aloud";
-const RUNTIME_VERSION = "kokoro-explicit-v6";
+const RUNTIME_VERSION = "kokoro-explicit-v7";
+// The primary thread renders every assistant message through one
+// JSX call whose turn-specific props come from a spread ternary:
+// `n=c?{assistantCopyText:…,sourceTurnId:…}:{assistantCopyText:…,turnId:…,…}`
+// followed by `(0,a.jsx)(ew.F,{...n,item:s,…shared props…})`.
 const ASSISTANT_RENDER_SHARED_PROPS = [
   "item",
   "alwaysShowActions",
-  "assistantCopyText",
+  "responseUpdateTurnId",
   "savedContentResponseId",
   "after",
   "autoReviewStats",
@@ -39,39 +43,42 @@ const ASSISTANT_RENDER_SHARED_PROPS = [
   "onFileLinkOpen",
   "onFork",
   "renderCodeBlocksAsWritingBlocks",
+  "renderAnswerReply",
   "showActionRow",
-  "showTimestampHeader",
-  "showTimestampWithoutActions",
-  "timestampHoverOnly",
   "trailingActions",
+  "renderUsedSkillsDetails",
 ];
 const ASSISTANT_RENDER_LIVE_PROPS = [
+  "assistantCopyText",
   "turnId",
-  "showShimmer",
+  "isTurnInProgress",
   "getVisualizeTurnTriggerType",
-  "allowCopyWhileStreaming",
   "additionalActions",
   "persistentAdditionalActions",
 ];
+const ASSISTANT_RENDER_PROPS_DISTANCE = 4000;
+const ASSISTANT_RENDER_PROPS_TERNARY =
+  /(?<![\w$.])([A-Za-z_$][\w$]*)=[A-Za-z_$][\w$]*\?\{assistantCopyText:[^{}]*?,sourceTurnId:[A-Za-z_$][\w$]*\}:\{([^{}]*)\}/g;
+const ASSISTANT_RENDER_SPREAD_CALL =
+  /\(0,([A-Za-z_$][\w$]*)\.jsx\)\(([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?),\{\.\.\.([A-Za-z_$][\w$]*),(?=[^{}]*\bitem:)(?=[^{}]*\bconversationId:)([^{}]*)\}\)/g;
 
 function warn(message, patchName) {
   console.warn(`WARN: ${message} - skipping ${patchName}`);
 }
 
-// Since 26.1029 the desktop main process no longer serves `vscode://codex/<method>`
-// webview fetches from a handler map: the authenticated fetch wrapper only keeps
-// the dictation route and throws for everything else. Read aloud routes its own
-// single URL in that same request entry point and answers through the same
-// inline view-message sender the dictation route uses. Other Linux routes
-// (chronicle-skysight) may already sit in front of the dictation route as
-// `/*codex-linux-<id>-route*/` statements; the entry tolerates them.
+// Since 26.1209 webview HTTP requests reach the main process through the
+// per-window HTTP fetch service, which calls the fetch wrapper's
+// `async fetchHttp(requestId,request,signal,...)`. Its first statement serves
+// the dictation route inline and answers with `{response}` or an error
+// envelope. Read aloud routes its own single URL ahead of that statement.
+// Other Linux routes may already sit there as `/*codex-linux-<id>-route*/`
+// statements; the entry tolerates them in any order.
 const FETCH_ROUTE_URL = `vscode://codex/${HANDLER_NAME}`;
 const FETCH_ROUTE_MARKER = "/*codex-linux-read-aloud-route*/";
 const FETCH_ROUTE_HELPER = "function codexLinuxReadAloudFetch(";
-const VIEW_RESPONSE_SENDER = "this.options.chunkedMessageSender.sendInlineMessageForView(";
 const FETCH_REQUEST_ENTRY =
-  /async handleRequest\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)\{(?=(?:\/\*codex-linux-[a-z-]+-route\*\/[^\n]{0,4000}?)?if\("\/codex\/dictation-stream-connect-info"===\2\.url\)return void await this\.handleDictationStreamConnectInfoRequest\(\1,\2\))/g;
-const DICTATION_RESPONSE_METHOD = /async handleDictationStreamConnectInfoRequest\(([A-Za-z_$][\w$]*),[A-Za-z_$][\w$]*\)\{/g;
+  /async fetchHttp\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)(?:,[A-Za-z_$][\w$]*)*\)\{(?=(?:\/\*codex-linux-[a-z-]+-route\*\/[^\n]{0,4000}?)?if\(\2\.url===[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?\)return this\.getDictationStreamConnectInfo\(\1,\2,\3\);)/g;
+const DICTATION_RESPONSE_METHOD = /async getDictationStreamConnectInfo\([A-Za-z_$][\w$]*,[A-Za-z_$][\w$]*,[A-Za-z_$][\w$]*\)\{/g;
 
 function count(source, needle) {
   return source.split(needle).length - 1;
@@ -81,17 +88,19 @@ function findFetchRequestEntry(source) {
   const entries = Array.from(source.matchAll(FETCH_REQUEST_ENTRY));
   const responders = Array.from(source.matchAll(DICTATION_RESPONSE_METHOD));
   if (entries.length !== 1 || responders.length !== 1) return null;
-  // The dictation responder must answer through the inline view-message sender;
-  // that is the channel the webview fetch client listens to for responses.
+  // The dictation responder must answer with a `{response}` object and the
+  // fetch-response error envelope; read aloud answers in the same shapes.
   const responderStart = responders[0].index;
-  const responderBody = source.slice(responderStart, responderStart + 1500);
-  if (!responderBody.includes(`${VIEW_RESPONSE_SENDER}${responders[0][1]},{type:"fetch-response"`)) return null;
+  const responderBody = source.slice(responderStart, responderStart + 2000);
+  if (!responderBody.includes("{response:Response.json(") || !responderBody.includes('{type:"fetch-response",responseType:"error",')) {
+    return null;
+  }
   const match = entries[0];
-  return { insertAt: match.index + match[0].length, webContentsVar: match[1], requestVar: match[2] };
+  return { insertAt: match.index + match[0].length, requestIdVar: match[1], requestVar: match[2], signalVar: match[3] };
 }
 
-function fetchRouteSource(webContentsVar, requestVar) {
-  return `${FETCH_ROUTE_MARKER}if(${JSON.stringify(FETCH_ROUTE_URL)}===${requestVar}?.url)return void await codexLinuxReadAloudFetch(${requestVar},codexLinuxReadAloudMessage=>${VIEW_RESPONSE_SENDER}${webContentsVar},codexLinuxReadAloudMessage));`;
+function fetchRouteSource(requestIdVar, requestVar, signalVar) {
+  return `${FETCH_ROUTE_MARKER}if(${JSON.stringify(FETCH_ROUTE_URL)}===${requestVar}?.url)return codexLinuxReadAloudFetch(${requestIdVar},${requestVar},${signalVar});`;
 }
 
 function applyMainBundlePatch(source) {
@@ -164,10 +173,10 @@ function applyMainBundlePatch(source) {
     `function codexLinuxReadAloudGetSetting(e){let t=codexLinuxReadAloudSettingKey(e),n=codexLinuxReadAloudSettings()[t];return{value:t===${JSON.stringify(KOKORO_SPEED_KEY)}?codexLinuxReadAloudClampSpeed(n??1.05):n===!0}}`,
     `function codexLinuxReadAloudSetSetting(e,t){let n=codexLinuxReadAloudSettingKey(e),r=codexLinuxReadAloudSettings();r[n]=n===${JSON.stringify(KOKORO_SPEED_KEY)}?codexLinuxReadAloudClampSpeed(t):t===!0;codexLinuxReadAloudWriteSettings(r);return{success:!0,value:r[n]}}`,
     `function codexLinuxReadAloudHandle(e={}){return e.action===\`config\`?codexLinuxReadAloudConfig():e.action===\`get-setting\`?codexLinuxReadAloudGetSetting(e.key):e.action===\`set-setting\`?codexLinuxReadAloudSetSetting(e.key,e.value):e.action===\`setup\`?codexLinuxReadAloudSetup(e):e.action===\`stop\`?codexLinuxReadAloudStop():e.action===\`speak\`&&e.source===\`button\`?codexLinuxReadAloudSpeak(e.text,{requireEnabled:!1}):codexLinuxReadAloudReport({spoken:!1,reason:\`not-explicit\`})}`,
-    `async function codexLinuxReadAloudFetch(e,t){let n=e?.requestId;try{let r;try{r=typeof e?.body===\`string\`&&e.body.length>0?JSON.parse(e.body):e?.body??{}}catch{throw Error(\`Invalid read aloud request\`)}let i=await codexLinuxReadAloudHandle(r&&typeof r===\`object\`?r:{});t({type:\`fetch-response\`,responseType:\`success\`,requestId:n,status:200,headers:{"content-type":\`application/json\`},bodyJsonString:JSON.stringify(i??null)})}catch(r){t({type:\`fetch-response\`,responseType:\`error\`,requestId:n,status:500,error:r instanceof Error?r.message:String(r)})}}`,
+    `async function codexLinuxReadAloudFetch(n,e,s){try{s?.throwIfAborted?.();if(e?.method!==\`POST\`)throw Error(\`Read aloud requests require POST\`);let r;try{r=typeof e?.body===\`string\`&&e.body.length>0?JSON.parse(e.body):{}}catch{throw Error(\`Invalid read aloud request\`)}let i=await codexLinuxReadAloudHandle(r&&typeof r===\`object\`&&!Array.isArray(r)?r:{});return{response:Response.json(i??null)}}catch(r){return{type:\`fetch-response\`,responseType:\`error\`,requestId:n,status:s?.aborted?499:500,error:r instanceof Error?r.message:String(r)}}}`,
   ].join("");
 
-  const routed = `${source.slice(0, entry.insertAt)}${fetchRouteSource(entry.webContentsVar, entry.requestVar)}${source.slice(entry.insertAt)}`;
+  const routed = `${source.slice(0, entry.insertAt)}${fetchRouteSource(entry.requestIdVar, entry.requestVar, entry.signalVar)}${source.slice(entry.insertAt)}`;
   const helperInsertAt = routed.startsWith(`"use strict";`)
     ? `"use strict";`.length
     : routed.startsWith(`'use strict';`)
@@ -176,15 +185,18 @@ function applyMainBundlePatch(source) {
   return routed.slice(0, helperInsertAt) + helper + routed.slice(helperInsertAt);
 }
 
-function readAloudRuntimeSource() {
+// `servicesModule` is an expression, evaluated lazily inside the runtime, that
+// yields the webview module exporting the desktop `appServices` (including the
+// per-window `httpFetch` service).
+function readAloudRuntimeSource(servicesModule) {
   return [
     `;(()=>{const VERSION=${JSON.stringify(RUNTIME_VERSION)};if(globalThis.codexLinuxReadAloudVersion===VERSION)return;globalThis.codexLinuxReadAloudVersion=VERSION;try{globalThis.speechSynthesis?.cancel?.()}catch{}`,
-    `const METHOD=${JSON.stringify(HANDLER_NAME)};let seq=0,pending=new Map,currentButton=null,currentSpeakTimer=null;`,
-    `function onMessage(e){let t=e?.data;if(!t||typeof t!="object"||t.type!=="fetch-response")return;let n=pending.get(t.requestId);if(!n)return;pending.delete(t.requestId);if(t.responseType==="success"){let e=null;try{e=t.bodyJsonString?JSON.parse(t.bodyJsonString):null}catch{}n.resolve({status:t.status,body:e})}else n.reject(Error(t.error||"fetch failed"))}`,
-    `window.addEventListener("message",onMessage);`,
+    `const METHOD=${JSON.stringify(HANDLER_NAME)};let seq=0,currentButton=null,currentSpeakTimer=null;`,
+    `function httpFetch(){try{return(${servicesModule})?.appServices?.httpFetch??null}catch{return null}}`,
     `function dispatch(payload){let bridge=window.electronBridge,event=new CustomEvent("codex-message-from-view",{detail:payload});if(bridge?.sendMessageFromView){event.__codexForwardedViaBridge=!0;bridge.sendMessageFromView(payload).catch(()=>{})}window.dispatchEvent(event)}`,
     `function log(message,tags={}){dispatch({type:"log-message",level:"info",message,tags:{safe:tags,sensitive:{}}})}`,
-    `function hostPost(method,body,timeoutMs=4000){let requestId="codex-linux-read-aloud-"+ ++seq;let payload={type:"fetch",hostId:"local",requestId,method:"POST",url:"vscode://codex/"+method,body:JSON.stringify(body??{})};return new Promise((resolve,reject)=>{pending.set(requestId,{resolve,reject});setTimeout(()=>{pending.delete(requestId);reject(Error("timeout"))},timeoutMs);dispatch(payload)})}`,
+    `function release(value){try{value?.[Symbol.dispose]?.()}catch{}}`,
+    `async function hostPost(method,body,timeoutMs=4000){let service=httpFetch();if(typeof service?.fetch!=="function")throw Error("HTTP fetch service is unavailable");let requestId="codex-linux-read-aloud-"+Date.now()+"-"+ ++seq,timer,call=service.fetch(requestId,{url:"vscode://codex/"+method,method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body??{})}),timeout=new Promise((resolve,reject)=>{timer=setTimeout(()=>{Promise.resolve(service.cancel?.(requestId)).catch(()=>{});reject(Error("timeout"))},timeoutMs)});try{let reply=await Promise.race([call,timeout]);if(reply==null||typeof reply!=="object"||!("response" in reply))throw Error(reply?.error||"fetch failed");let response=reply.response,text=await response.text(),parsed=null;try{parsed=text?JSON.parse(text):null}catch{}if(!response.ok)throw Error(parsed?.error||"fetch failed");return{status:response.status,body:parsed}}finally{clearTimeout(timer);Promise.resolve(call).then(release,()=>{});release(call)}}`,
     `function post(params,timeoutMs=4000){return hostPost(METHOD,params,timeoutMs)}`,
     `function clean(text){return String(text||"").replace(/\\r\\n/g,"\\n").replace(/\`\`\`[\\s\\S]*?\`\`\`/g," code block. ").replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g,"$1").replace(/[*_#>~]/g,"").replace(/\\n{3,}/g,"\\n\\n").trim().slice(0,8e3)}`,
     `function buttonLabel(state,label){return label??(state==="speaking"?"Stop read aloud":state==="loading"?"Loading voice":state==="error"?"No voice available":"Read assistant response aloud")}`,
@@ -221,15 +233,15 @@ function readAloudButtonRowSource(jsxVar, itemVar, copyVar, conversationVar, eve
   return `(0,${jsxVar}.jsx)("div",{className:"codex-linux-read-aloud-row",children:${readAloudIconButtonSource(jsxVar, itemVar, copyVar, conversationVar, eventVar)}})`;
 }
 
-function applyIndexRuntimePatch(source) {
-  return ensureReadAloudRuntime(source);
+function applyIndexRuntimePatch(source, servicesModule = "globalThis.codexLinuxReadAloudServices") {
+  return ensureReadAloudRuntime(source, servicesModule);
 }
 
-function ensureReadAloudRuntime(source) {
+function ensureReadAloudRuntime(source, servicesModule) {
   if (source.includes(RUNTIME_VERSION)) {
     return source;
   }
-  return `${source}\n${readAloudRuntimeSource()}`;
+  return `${source}\n${readAloudRuntimeSource(servicesModule)}`;
 }
 
 function countOccurrences(source, needle) {
@@ -242,69 +254,61 @@ function countOccurrences(source, needle) {
   return count;
 }
 
+function propNamesOf(props) {
+  return new Set(Array.from(props.matchAll(/(?:^|,)([A-Za-z_$][\w$]*):/g), (prop) => prop[1]));
+}
+
 function inspectAssistantRenderContract(source) {
-  const jsxCallPattern =
-    /\(0,([A-Za-z_$][\w$]*)\.jsx\)\(([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?),\{(?=[^{}]*\bitem:)(?=[^{}]*\bassistantCopyText:)(?=[^{}]*\bconversationId:)([^{}]*)\}\)/g;
   const readProp = (props, name) =>
     new RegExp(`(?:^|,)${name}:([A-Za-z_$][\\w$]*)`).exec(props)?.[1] ?? null;
-  const candidates = Array.from(source.matchAll(jsxCallPattern), (match) => {
-    const props = match[3];
-    const propNames = new Set(
-      Array.from(props.matchAll(/(?:^|,)([A-Za-z_$][\w$]*):/g), (prop) => prop[1]),
-    );
-    let role = null;
-    if (ASSISTANT_RENDER_SHARED_PROPS.every((name) => propNames.has(name))) {
-      if (propNames.has("sourceTurnId") && !propNames.has("turnId")) {
-        role = "source-turn";
-      } else if (
-        !propNames.has("sourceTurnId") &&
-        ASSISTANT_RENDER_LIVE_PROPS.every((name) => propNames.has(name))
-      ) {
-        role = "live-turn";
-      }
-    }
+  const ternaries = Array.from(source.matchAll(ASSISTANT_RENDER_PROPS_TERNARY), (match) => ({
+    end: match.index + match[0].length,
+    live: ASSISTANT_RENDER_LIVE_PROPS.every((name) => propNamesOf(match[2]).has(name)),
+    propsVar: match[1],
+  }));
+  const candidates = Array.from(source.matchAll(ASSISTANT_RENDER_SPREAD_CALL), (match) => {
+    const [text, jsxVar, component, propsVar, props] = match;
+    const propNames = propNamesOf(props);
     const itemVar = readProp(props, "item");
-    const copyVar = readProp(props, "assistantCopyText");
     const conversationVar = readProp(props, "conversationId");
+    const shared = ASSISTANT_RENDER_SHARED_PROPS.every((name) => propNames.has(name));
     const replacement =
-      itemVar == null || copyVar == null || conversationVar == null
+      !shared || itemVar == null || conversationVar == null
         ? null
-        : `(0,${match[1]}.jsxs)(${match[1]}.Fragment,{children:[${match[0]},${readAloudButtonRowSource(match[1], itemVar, copyVar, conversationVar, "e")}]})`;
+        : `(0,${jsxVar}.jsxs)(${jsxVar}.Fragment,{children:[${text},${readAloudButtonRowSource(jsxVar, itemVar, `${propsVar}.assistantCopyText`, conversationVar, "codexLinuxReadAloudEvent")}]})`;
     return {
-      component: match[2],
-      end: match.index + match[0].length,
-      jsxVar: match[1],
-      match: match[0],
+      component,
+      end: match.index + text.length,
+      jsxVar,
+      match: text,
+      propsVar,
       replacement,
-      role,
       start: match.index,
     };
   });
-  const roles = new Map(candidates.map((candidate) => [candidate.role, candidate]));
-  const completeSet =
-    candidates.length === 2 &&
-    roles.size === 2 &&
-    roles.has("source-turn") &&
-    roles.has("live-turn") &&
-    candidates.every(
-      (candidate) =>
-        candidate.replacement != null &&
-        candidate.jsxVar === candidates[0].jsxVar &&
-        candidate.component === candidates[0].component,
-    );
-  if (!completeSet) {
-    return { candidates, state: "invalid" };
+  const [ternary] = ternaries;
+  const [candidate] = candidates;
+  const coherent =
+    ternaries.length === 1 &&
+    ternary.live &&
+    candidates.length === 1 &&
+    candidate.replacement != null &&
+    candidate.propsVar === ternary.propsVar &&
+    candidate.start > ternary.end &&
+    candidate.start - ternary.end <= ASSISTANT_RENDER_PROPS_DISTANCE;
+  if (!coherent) {
+    return { candidates, ternaries, state: "invalid" };
   }
 
-  const wrapped = candidates.map((candidate) => source.includes(candidate.replacement));
+  const wrapped = source.includes(candidate.replacement);
   const helperCount = countOccurrences(source, `globalThis.${HELPER_MARKER}?.(`);
-  if (wrapped.every((value) => !value) && helperCount === 0) {
-    return { candidates, state: "unpatched" };
+  if (!wrapped && helperCount === 0) {
+    return { candidates, ternaries, state: "unpatched" };
   }
-  if (wrapped.every(Boolean) && helperCount === candidates.length) {
-    return { candidates, state: "patched" };
+  if (wrapped && helperCount === 1) {
+    return { candidates, ternaries, state: "patched" };
   }
-  return { candidates, state: "invalid" };
+  return { candidates, ternaries, state: "invalid" };
 }
 
 function applyAssistantRenderPatch(source) {
@@ -315,6 +319,7 @@ function applyAssistantRenderPatch(source) {
   if (contract.state !== "unpatched") {
     if (
       contract.candidates.length > 0 ||
+      contract.ternaries.length > 0 ||
       source.includes(`globalThis.${HELPER_MARKER}?.(`)
     ) {
       warn("Could not find complete assistant message render call set", "read aloud assistant render patch");
@@ -322,25 +327,36 @@ function applyAssistantRenderPatch(source) {
     return source;
   }
 
-  let patched = source;
-  for (const candidate of [...contract.candidates].reverse()) {
-    patched = `${patched.slice(0, candidate.start)}${candidate.replacement}${patched.slice(candidate.end)}`;
-  }
-  return patched;
+  const [candidate] = contract.candidates;
+  return `${source.slice(0, candidate.start)}${candidate.replacement}${source.slice(candidate.end)}`;
 }
 
 // The webview runtime is appended to the rspack runtime entry chunks: the
 // chunks that own the chunked host-message decoder and export the webpack
-// require function. The main window and detached windows each load one.
+// require function. The main window and detached windows each load one. Each
+// entry also defines the module exporting the desktop `appServices` getter;
+// the runtime resolves it through the entry's own require binding at call
+// time, so it always sees the services the app installed.
 const RUNTIME_ENTRY_NEEDLES = ["codex-host-chunked-message-v1", "as __webpack_require__}"];
-const RUNTIME_ENTRY_EXPORT = /export\{[A-Za-z_$][\w$]* as __webpack_require__\}/;
+const RUNTIME_ENTRY_EXPORT = /export\{([A-Za-z_$][\w$]*) as __webpack_require__\}/g;
+const APP_SERVICES_MODULE =
+  /(?<=[{,])([A-Za-z0-9_$]+)\([A-Za-z_$][\w$]*,([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)\{let [A-Za-z_$][\w$]*(?:,[A-Za-z_$][\w$]*)*;(?:\3\.r\(\2\),)?\3\.d\(\2,\{(?:[A-Za-z_$][\w$]*:\(\)=>[A-Za-z_$][\w$]*,)*appServices:\(\)=>/g;
+
+function runtimeEntryServicesModule(source) {
+  const exports = Array.from(source.matchAll(RUNTIME_ENTRY_EXPORT));
+  const modules = Array.from(source.matchAll(APP_SERVICES_MODULE));
+  if (exports.length !== 1 || modules.length !== 1 || !source.includes(RUNTIME_ENTRY_NEEDLES[0])) return null;
+  return `${exports[0][1]}(${JSON.stringify(modules[0][1])})`;
+}
 
 function applyRuntimeEntryPatch(source) {
-  if (!RUNTIME_ENTRY_EXPORT.test(source) || !source.includes(RUNTIME_ENTRY_NEEDLES[0])) {
+  if (source.includes(RUNTIME_VERSION)) return source;
+  const servicesModule = runtimeEntryServicesModule(source);
+  if (servicesModule == null) {
     console.warn("WARN: Could not find rspack webview runtime entry contract - skipping read aloud webview runtime patch");
     return source;
   }
-  return ensureReadAloudRuntime(source);
+  return ensureReadAloudRuntime(source, servicesModule);
 }
 
 function applyAssistantAssetPatch(source) {

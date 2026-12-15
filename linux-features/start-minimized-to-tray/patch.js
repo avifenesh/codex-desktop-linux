@@ -16,19 +16,18 @@ const LABEL_TRANSLATIONS = require("./labels.json");
 const DESCRIPTION_IDS = ["settings.general.startMinimizedToTray.description", "settings.general.startMinimizedToTrayOnlyOnBoot.description"];
 const DESCRIPTION_TRANSLATIONS = require("./descriptions.json");
 const ID = "[A-Za-z_$][\\w$]*";
-// Since 26.1029 the desktop main process no longer serves `vscode://codex/<method>`
-// webview fetches from a handler map. The view-message handler forwards every
-// "fetch" message to the authenticated fetch wrapper, which only keeps the
-// dictation route. This feature answers its own single URL in that view-message
-// handler, before the wrapper, using the handler's profile global state and its
-// inline view-message sender (the channel the webview fetch client listens to).
-const ROUTE_URL = "vscode://codex/codex-linux-start-minimized-to-tray";
+// The webview's HTTP requests reach the main process through the per-window
+// HTTP fetch service, which serves only network and dictation requests. This
+// feature owns one private view message instead: the main-process
+// view-message handler answers it from the profile global state through its
+// inline view-message sender, the channel the settings client listens to.
+const REQUEST_TYPE = "codex-linux-start-minimized-to-tray-request";
+const RESPONSE_TYPE = "codex-linux-start-minimized-to-tray-response";
 const ROUTE_MARKER = "/*codex-linux-start-minimized-to-tray-route*/";
-const FETCH_FORWARD = new RegExp(`await this\\.fetchWrapper\\.handleRequest\\((${ID}),(${ID})\\);break;case"cancel-fetch":`, "g");
-const FETCH_CASE = 'case"fetch":';
-const VIEW_HANDLER_FIELDS = ["fetchWrapper;", "globalState;", "chunkedMessageSender;"];
+const VIEW_HANDLER_FIELDS = ["globalState;", "chunkedMessageSender;", "appServerConnectionRegistry;"];
+const HANDLE_MESSAGE = new RegExp(`async handleMessage\\((${ID}),(${ID})\\)\\{`, "g");
 
-// Answers one webview fetch for the two owned preference keys.
+// Answers one settings request for the two owned preference keys.
 function codexLinuxStartMinimizedRoute(request, globalState, respond) {
   const requestId = request?.requestId;
   try {
@@ -51,54 +50,80 @@ function codexLinuxStartMinimizedRoute(request, globalState, respond) {
     } else {
       throw Error("Unsupported start minimized to tray action");
     }
-    respond({ type: "fetch-response", responseType: "success", requestId, status: 200,
-      headers: { "content-type": "application/json" }, bodyJsonString: JSON.stringify(result) });
+    respond({ type: "codex-linux-start-minimized-to-tray-response", responseType: "success", requestId,
+      bodyJsonString: JSON.stringify(result) });
   } catch (error) {
-    respond({ type: "fetch-response", responseType: "error", requestId, status: 500,
+    respond({ type: "codex-linux-start-minimized-to-tray-response", responseType: "error", requestId,
       error: error instanceof Error ? error.message : String(error) });
   }
 }
 
-function routeSource(webContents, request) {
-  return `${ROUTE_MARKER}if(${JSON.stringify(ROUTE_URL)}===${request}?.url){codexLinuxStartMinimizedRoute(${request},this.globalState,codexLinuxStartMinimizedResponse=>this.chunkedMessageSender.sendInlineMessageForView(${webContents},codexLinuxStartMinimizedResponse));break}`;
+function routeSource(webContents, message) {
+  return `${ROUTE_MARKER}case${JSON.stringify(REQUEST_TYPE)}:codexLinuxStartMinimizedRoute(${message},this.globalState,codexLinuxStartMinimizedResponse=>this.chunkedMessageSender.sendInlineMessageForView(${webContents},codexLinuxStartMinimizedResponse));break;`;
 }
 
-// The "fetch" case belongs to exactly one view-message handler class: the one
-// declaring the fetch wrapper, profile global state and inline view-message
-// sender. Look it up by its declaration rather than the nearest "class "
-// keyword, because other Linux features inject helpers (some with their own
-// classes) into the handler's methods.
+// The view-message switch belongs to exactly one handler class: the one
+// declaring the profile global state, inline view-message sender and app
+// server connection registry. Look it up by its declaration rather than the
+// nearest "class " keyword, because other Linux features inject helpers
+// (some with their own classes) into the handler's methods.
 const CLASS_OPEN = new RegExp(`class ${ID}(?: extends ${ID}(?:\\.${ID})*)?\\{`, "g");
-function viewHandlerOwnsIndex(source, caseIndex, endIndex) {
-  const owners = [...source.slice(0, caseIndex).matchAll(CLASS_OPEN)]
+function viewHandlerClasses(source) {
+  return [...source.matchAll(CLASS_OPEN)]
     .map((match) => match.index + match[0].length - 1)
     .filter((open) => {
       const fields = source.slice(open, open + 1000).split(/[(=]/, 1)[0];
       return VIEW_HANDLER_FIELDS.every((field) => fields.includes(field));
-    });
-  return owners.length === 1 && findMatchingBrace(source, owners[0]) >= endIndex;
+    })
+    .map((open) => ({ open, end: findMatchingBrace(source, open) }));
 }
 
-// Other Linux features may route their own URLs in the same "fetch" case
-// before this one; they are tolerated only as complete codex-linux routes.
-function fetchRoutePlan(source) {
-  const forwards = [...source.matchAll(FETCH_FORWARD)];
-  if (forwards.length !== 1) return null;
-  const forward = forwards[0];
-  const [, webContents, request] = forward;
-  const caseIndex = source.lastIndexOf(FETCH_CASE, forward.index);
-  const between = source.slice(caseIndex + FETCH_CASE.length, forward.index);
-  if (caseIndex === -1 || (between.length > 0 && !between.startsWith("/*codex-linux-"))) return null;
-  if (caseIndex === -1 || !viewHandlerOwnsIndex(source, caseIndex, forward.index)) return null;
-  const route = routeSource(webContents, request);
+// The dispatcher is the first switch on the message type in the owner's
+// `handleMessage(webContents,message)`, recognized by upstream view messages
+// it acknowledges. Other Linux features may add their own cases right after
+// the switch head; they are tolerated, so the head stays the insertion point.
+function viewMessageSwitch(source) {
+  const classes = viewHandlerClasses(source);
+  if (classes.length !== 1 || classes[0].end === -1) return null;
+  const [owner] = classes;
+  const methods = [...source.slice(owner.open, owner.end).matchAll(HANDLE_MESSAGE)];
+  if (methods.length !== 1) return null;
+  const [method] = methods;
+  const [, webContents, message] = method;
+  const open = owner.open + method.index + method[0].length - 1;
+  const close = findMatchingBrace(source, open);
+  if (close === -1 || close > owner.end) return null;
+  const body = source.slice(open, close);
+  const head = `switch(${message}.type){`;
+  const headIndex = body.indexOf(head);
+  if (headIndex === -1 || body.indexOf("switch(") !== headIndex) return null;
+  const switchOpen = open + headIndex + head.length - 1;
+  const switchClose = findMatchingBrace(source, switchOpen);
+  if (switchClose === -1 || switchClose > close) return null;
+  const cases = source.slice(switchOpen, switchClose);
+  if (!['case"show-settings":', 'case"view-focused":', 'case"ready":'].every((needle) => cases.includes(needle))) return null;
+  return { insertAt: switchOpen + 1, switchClose, webContents, message };
+}
+
+function viewMessageRoutePlan(source) {
+  const dispatcher = viewMessageSwitch(source);
+  if (!dispatcher) return null;
+  const route = routeSource(dispatcher.webContents, dispatcher.message);
   const routeCount = source.split(ROUTE_MARKER).length - 1;
   if (routeCount === 1) {
-    return source.slice(forward.index - route.length, forward.index) === route ? (patched) => patched : null;
+    const index = source.indexOf(route);
+    return index > dispatcher.insertAt - 1 && index < dispatcher.switchClose && source.split(route).length === 2
+      ? (patched) => patched : null;
   }
-  if (routeCount !== 0) return null;
+  if (routeCount !== 0 || source.includes(JSON.stringify(REQUEST_TYPE))) return null;
+  // Other edits of this patch shift offsets, so re-resolve the switch in the
+  // patched source; the contract is unchanged by those edits.
   return (patched) => {
-    const index = patched.indexOf(forward[0]);
-    return patched.slice(0, index) + route + patched.slice(index);
+    const current = viewMessageSwitch(patched);
+    if (!current || current.message !== dispatcher.message || current.webContents !== dispatcher.webContents) {
+      throw Error("Start minimized to tray view-message switch changed while patching");
+    }
+    return patched.slice(0, current.insertAt) + route + patched.slice(current.insertAt);
   };
 }
 
@@ -143,30 +168,9 @@ async function codexLinuxStartMinimizedTrayReady(setup, isReady, timeoutMs = 300
   }
 }
 
-// Seven upstream references: both startup window creations, both reveal
-// decisions, the renderer mode gate, and both startup-progress windows.
-const EXPECTED_LAUNCH_PARTS = 8;
-
 function unique(source, pattern) {
   const matches = [...source.matchAll(pattern)];
   return matches.length === 1 ? matches[0] : null;
-}
-
-function backgroundContract(source, first) {
-  if (!first) return null;
-  const pattern = new RegExp(
-    `let (${ID})="1"===process\\.env\\.CODEX_ELECTRON_START_IN_BACKGROUND,(${ID})=`,
-    "g",
-  );
-  const matches = [...source.matchAll(pattern)].filter(
-    (match) => match[1] === first[5] && match[2] === first[4],
-  );
-  return matches.length === 1 ? matches[0] : null;
-}
-
-function firstWindowContract(source, background) {
-  const bg = escapeRegExp(background);
-  return unique(source, new RegExp(`let (${ID})=${ID}\\.deepLinks\\.isWakeOnlyLaunch\\(\\)&&!${ID}\\?null:await (${ID})\\.ensureWindow\\(\\{background:${bg}\\}\\),${ID}=null==\\1\\?null:\\2\\.windowManager\\.getPersistenceWindowId\\(\\1\\);\\1\\?\\.once\\("show",\\(\\)=>\\{(${ID})\\.handleInitialWindowVisible\\(\\)\\}\\),null==\\1\\|\\|${bg}\\|\\|(${ID})\\(\\1,!(${ID})\\)`, "g"));
 }
 
 // The startup window-services call passes upstream's tray readiness predicate;
@@ -178,8 +182,15 @@ function trayReadyContract(source, fromIndex) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+// The renderer mode handler; its upstream background deferral must replay
+// the same webContents and mode the hidden-start deferral captures.
 function windowModeContract(source) {
-  return unique(source, new RegExp(`setPrimaryWindowMode\\((${ID}),(${ID})\\)\\{let (${ID})=(${ID})\\.BrowserWindow\\.fromWebContents\\(\\1\\);if\\(!\\3\\|\\|\\3\\.isDestroyed\\(\\)\\)return;let (${ID})=this\\.windowManager\\.getPrimaryWindow\\(\\);if\\(!\\5\\|\\|\\5\\.isDestroyed\\(\\)\\|\\|\\5\\.id!==\\3\\.id\\)return;`, "g"));
+  const match = unique(source, new RegExp(`setPrimaryWindowMode\\((${ID}),(${ID})\\)\\{let (${ID})=(${ID})\\.BrowserWindow\\.fromWebContents\\(\\1\\);if\\(!\\3\\|\\|\\3\\.isDestroyed\\(\\)\\)return;let (${ID})=this\\.windowManager\\.getPrimaryWindow\\(\\);if\\(!\\5\\|\\|\\5\\.isDestroyed\\(\\)\\|\\|\\5\\.id!==\\3\\.id\\)return;`, "g"));
+  if (!match) return null;
+  const [, webContents, mode, window] = match;
+  const body = source.slice(match.index, findMatchingBrace(source, source.indexOf("{", match.index)) + 1);
+  const deferral = `if(!this.shouldShowPrimaryWindow()&&!${window}.isVisible())return void ${window}.once("show",()=>this.setPrimaryWindowMode(${webContents},${mode}));`;
+  return body.split(deferral).length === 2 ? match : null;
 }
 
 function hiddenWindowModeBody(webContents, mode, window) {
@@ -194,169 +205,92 @@ function trayReadinessStatement(services, isReady) {
   return `if(codexLinuxStartMinimized){let ready=await ${MAIN_MARKER}(codexLinuxStartMinimizedTraySetup,${isReady});console.info(\`[start-minimized-to-tray] tray readiness\`,{ready});codexLinuxStartMinimized=codexLinuxStartMinimized&&ready}${services}.windowManager.codexLinuxStartMinimized=codexLinuxStartMinimized;`;
 }
 
-function hasCompleteMainPatch(source, state, startup) {
-  const exactlyOnce = value => source.split(value).length === 2;
-  const launchBackground = `(${startup[1]}.isBackgroundLaunch||codexLinuxStartMinimized)`;
-  const first = firstWindowContract(source, launchBackground);
-  const windowMode = windowModeContract(source);
-  const trayReady = trayReadyContract(source, state.index);
-  const traySetup = unique(source, new RegExp(`let codexLinuxStartMinimizedTraySetup=\\((${ID})\\|\\|"linux"===process\\.platform\\)\\?(${ID})\\(\\):null;`, "g"));
-  if (!first || !windowMode || !trayReady || !traySetup) return false;
-  const clearHidden = `codexLinuxStartMinimized=!1;${first[2]}.windowManager.codexLinuxStartMinimized=!1;`;
-  const activations = unique(source, new RegExp(`(${ID})=async\\((${ID}),(${ID})\\)=>\\{${escapeRegExp(clearHidden)}try\\{${escapeRegExp(first[2])}\\.hotkeyWindowLifecycleManager\\.hide\\(\\)`, "g"));
-  const trayActivation = unique(source, new RegExp(`(${ID})=async\\((${ID}),(${ID})\\)=>\\{${escapeRegExp(clearHidden)}let ${ID}=await \\(async\\(${ID},${ID}\\)=>\\{if\\(!(${ID})&&\\(!codexLinuxStartMinimizedRequested\\|\\|${escapeRegExp(first[2])}\\.getPrimaryWindow\\(\\)==null\\)\\)return null;${escapeRegExp(first[2])}\\.hotkeyWindowLifecycleManager\\.hide\\(\\)`, "g"));
-  if (!activations || !trayActivation || !unique(source, new RegExp(`if\\(${ID}\\.deepLinks\\.queueProcessArgs\\(${ID}\\)\\)\\{\\(${ID}\\|\\|codexLinuxStartMinimizedRequested\\)&&${escapeRegExp(activations[1])}\\(\\);return\\}`, "g"))) return false;
-  return [
-    codexLinuxStartMinimizedRoute.toString(),
-    codexLinuxStartMinimizedTrayReady.toString(),
-    codexLinuxStartMinimizedAutostart.toString(),
-    codexLinuxStartMinimizedPreference.toString(),
-    state[0] + preferenceDeclaration(state[1]),
-    trayReadinessStatement(first[2], trayReady[1]) + first[0],
-    windowMode[0] + hiddenWindowModeBody(...windowMode.slice(1, 4)),
-    `${startup[1]}.onInteractiveLaunch=()=>{${clearHidden}null==${first[1]}||${first[1]}.isDestroyed()||${first[4]}(${first[1]}),`,
-  ].every(exactlyOnce) && source.split(clearHidden).length === 4 &&
-    source.split(launchBackground).length === EXPECTED_LAUNCH_PARTS;
-}
+const traySetupSource = (enabled, setup) =>
+  `;let codexLinuxStartMinimizedTraySetup=(${enabled}||"linux"===process.platform)?${setup}():null;`;
 
-function applyCurrentHiddenStartupPatch(source, installFetchRoute, state, startup) {
+// Current upstream startup: the profile state is loaded right after the
+// startup logger, the first window is created hidden behind the startup
+// screen and revealed later unless this is a background launch, and that
+// reveal is the interactive-launch callback.
+function startupContracts(source) {
+  const state = unique(source, new RegExp(`let ${ID}=${ID}\\.${ID}\\(\\),(${ID})=await ${ID}\\.${ID}\\(\\{moduleDir:__dirname\\}\\),`, "g"));
+  const startup = unique(source, new RegExp(`shouldShowPrimaryWindow:\\(\\)=>!\\(?(${ID})\\.isBackgroundLaunch`, "g"));
   const windowCreation = unique(source, new RegExp(
-    `let (${ID})=${ID}\\.deepLinks\\.isWakeOnlyLaunch\\(\\)&&!${ID}\\?null:await (${ID})\\.ensureWindow\\(\\{background:!0,startupScreen:!0\\}\\),` +
+    `let (${ID})=${ID}\\.deepLinks\\.isWakeOnlyLaunch\\(\\)&&!${ID}\\?null:await (${ID})\\.ensureWindow\\(\\{background:!0,startupScreen:!0,restoreLastRoute:${ID}\\("startup"\\)\\}\\),` +
       `${ID}=null==\\1\\?null:\\2\\.windowManager\\.getPersistenceWindowId\\(\\1\\);`,
     "g",
   ));
-  const owner = startup?.[1];
-  const reveal = owner && unique(source, new RegExp(
-    `${escapeRegExp(owner)}\\.isBackgroundLaunch\\|\\|(${ID})\\(!(${ID})\\),${escapeRegExp(owner)}\\.onInteractiveLaunch=\\1`,
-    "g",
-  ));
-  const trayReady = trayReadyContract(source, state?.index ?? 0);
-  const traySetup = unique(source, new RegExp(`;\\((${ID})\\|\\|"linux"===process\\.platform\\)&&(${ID})\\(\\);`, "g"));
+  const trayReady = state && trayReadyContract(source, state.index);
   const windowMode = windowModeContract(source);
-  const activate = unique(source, new RegExp(`${ID}\\.app\\.on\\("activate",\\(\\)=>\\{if\\(!${ID}\\)\\{`, "g"));
-  if (!state || !startup || !windowCreation || !reveal || !trayReady || !traySetup || !windowMode || !activate) {
-    return null;
-  }
+  if (!state || !startup || !windowCreation || !trayReady || !windowMode) return null;
+  const owner = startup[1];
   const services = windowCreation[2];
-  const clearHidden = `codexLinuxStartMinimized=!1;${services}.windowManager.codexLinuxStartMinimized=!1;`;
-  let patched = source.replace(state[0], state[0] + preferenceDeclaration(state[1]));
-  patched = patched.replace(traySetup[0],
-    `;let codexLinuxStartMinimizedTraySetup=(${traySetup[1]}||"linux"===process.platform)?${traySetup[2]}():null;`);
-  const readiness = `if(codexLinuxStartMinimized){let ready=await ${MAIN_MARKER}(codexLinuxStartMinimizedTraySetup,${trayReady[1]});` +
-    `console.info(\`[start-minimized-to-tray] tray readiness\`,{ready});codexLinuxStartMinimized=codexLinuxStartMinimized&&ready}` +
-    `${services}.windowManager.codexLinuxStartMinimized=codexLinuxStartMinimized;`;
-  patched = patched.replace(reveal[0], readiness +
-    `(${owner}.isBackgroundLaunch||codexLinuxStartMinimized)||${reveal[1]}(!${reveal[2]}),` +
-    `${owner}.onInteractiveLaunch=()=>{${clearHidden}${reveal[1]}()}`);
-  patched = patched.replace(startup[0], `shouldShowPrimaryWindow:()=>!(${owner}.isBackgroundLaunch||codexLinuxStartMinimized)`);
-  patched = patched.replace(windowMode[0], windowMode[0] + hiddenWindowModeBody(...windowMode.slice(1, 4)));
-  patched = patched.replace(activate[0], activate[0].replace("=>{", `=>{${clearHidden}`));
-  const helpers = `${codexLinuxStartMinimizedRoute.toString()}\n${codexLinuxStartMinimizedAutostart.toString()}\n` +
-    `${codexLinuxStartMinimizedPreference.toString()}\n${codexLinuxStartMinimizedTrayReady.toString()}\n`;
-  return installFetchRoute(helpers + patched);
+  return {
+    state, startup, owner, services, trayReady, windowMode,
+    clearHidden: `codexLinuxStartMinimized=!1;${services}.windowManager.codexLinuxStartMinimized=!1;`,
+    readiness: trayReadinessStatement(services, trayReady[1]),
+    shouldShow: `shouldShowPrimaryWindow:()=>!(${owner}.isBackgroundLaunch||codexLinuxStartMinimized)`,
+  };
+}
+
+const HELPERS = [codexLinuxStartMinimizedRoute, codexLinuxStartMinimizedAutostart,
+  codexLinuxStartMinimizedPreference, codexLinuxStartMinimizedTrayReady].map((helper) => helper.toString());
+
+// A patched chunk is accepted only when every inserted piece is present
+// exactly once and bound to the same upstream names it was derived from.
+function hasCompleteMainPatch(source, contracts) {
+  const { state, owner, clearHidden, readiness, shouldShow, windowMode } = contracts;
+  const exactlyOnce = (value) => source.split(value).length === 2;
+  const clear = escapeRegExp(clearHidden);
+  const reveal = unique(source, new RegExp(`${escapeRegExp(readiness)}\\(${escapeRegExp(owner)}\\.isBackgroundLaunch\\|\\|codexLinuxStartMinimized\\)\\|\\|(${ID})\\(!${ID}\\),${escapeRegExp(owner)}\\.onInteractiveLaunch=\\(\\)=>\\{${clear}\\1\\(\\)\\}`, "g"));
+  const traySetup = unique(source, new RegExp(`;let codexLinuxStartMinimizedTraySetup=\\((${ID})\\|\\|"linux"===process\\.platform\\)\\?(${ID})\\(\\):null;`, "g"));
+  const activate = unique(source, new RegExp(`${ID}\\.app\\.on\\("activate",\\(\\)=>\\{${clear}if\\(!${ID}\\)\\{`, "g"));
+  return reveal != null && traySetup != null && activate != null &&
+    [...HELPERS, state[0] + preferenceDeclaration(state[1]), shouldShow,
+      windowMode[0] + hiddenWindowModeBody(...windowMode.slice(1, 4))].every(exactlyOnce) &&
+    // Exactly two resets (interactive launch and app activation), each
+    // clearing both the startup flag and the window-manager copy.
+    source.split(clearHidden).length === 3 && source.split("codexLinuxStartMinimized=!1").length === 5;
 }
 
 function applyMainPatch(source) {
-  const installFetchRoute = fetchRoutePlan(source);
-  if (!installFetchRoute) {
-    console.warn("WARN: Start minimized to tray fetch route owner missing or ambiguous");
+  const installRoute = viewMessageRoutePlan(source);
+  if (!installRoute) {
+    console.warn("WARN: Start minimized to tray view-message route owner missing or ambiguous");
     return source;
   }
-  const state = unique(source, new RegExp(`let (${ID})=await \\(0,${ID}\\.${ID}\\)\\(\\{moduleDir:__dirname\\}\\),`, "g"));
-  const startup = unique(source, new RegExp(`shouldShowPrimaryWindow:\\(\\)=>!\\(?(${ID})\\.isBackgroundLaunch`, "g"));
-  const owner = startup?.[1] ?? "__missing";
-  const launchBackground = source.includes(`function ${MAIN_MARKER}(`)
-    ? `(${owner}.isBackgroundLaunch||codexLinuxStartMinimized)`
-    : `${owner}.isBackgroundLaunch`;
-  const first = firstWindowContract(source, launchBackground);
-  const background = backgroundContract(source, first);
-  if (first == null && !source.includes(`function ${MAIN_MARKER}(`)) {
-    const current = applyCurrentHiddenStartupPatch(source, installFetchRoute, state, startup);
-    if (current != null) return current;
-  }
-  if (source.includes(`function ${MAIN_MARKER}(`)) {
-    if (source.includes(".deepLinks.isWakeOnlyLaunch()") &&
-        source.includes(".ensureWindow({background:!0,startupScreen:!0})") &&
-        source.includes(".onInteractiveLaunch=()=>{codexLinuxStartMinimized=!1;") &&
-        source.includes(".windowManager.codexLinuxStartMinimized=codexLinuxStartMinimized;") &&
-        source.includes("shouldShowPrimaryWindow:()=>!(") &&
-        source.includes("this.codexLinuxStartMinimizedWindowMode={") &&
-        source.split(ROUTE_MARKER).length === 2) {
-      return source;
-    }
-    if (!background || !state || !startup || !hasCompleteMainPatch(source, state, startup) ||
-        source.split(ROUTE_MARKER).length !== 2) {
-      console.warn("WARN: Start minimized to tray patched startup contract missing or ambiguous");
-      return source;
-    }
-    return source;
-  }
+  const contracts = startupContracts(source);
   if (source.includes("codexLinuxStartMinimized")) {
-    console.warn("WARN: Start minimized to tray patched startup contract missing or ambiguous");
+    if (!contracts || !hasCompleteMainPatch(source, contracts) || source.split(ROUTE_MARKER).length !== 2) {
+      console.warn("WARN: Start minimized to tray patched startup contract missing or ambiguous");
+    }
     return source;
   }
-  const launchPattern = escapeRegExp(launchBackground);
-  const trayReady = trayReadyContract(source, state?.index ?? 0);
+  const reveal = contracts && unique(source, new RegExp(
+    `${escapeRegExp(contracts.owner)}\\.isBackgroundLaunch\\|\\|(${ID})\\(!(${ID})\\),${escapeRegExp(contracts.owner)}\\.onInteractiveLaunch=\\1`,
+    "g",
+  ));
   const traySetup = unique(source, new RegExp(`;\\((${ID})\\|\\|"linux"===process\\.platform\\)&&(${ID})\\(\\);`, "g"));
-  const last = unique(source, new RegExp(`(${ID})===(${ID})\\|\\|${launchPattern}\\|\\|(${ID})\\(\\1,!(${ID})\\)`, "g"));
-  // The current upstream bundle already defers restored maximization until
-  // show. Require that contract instead of carrying the retired custom patch.
-  const maximize = unique(source, new RegExp(`${ID}\\.once\\("ready-to-show",\\(\\)=>\\{(${ID})\\.isDestroyed\\(\\)\\|\\|\\(\\1\\.isVisible\\(\\)\\?(${ID})\\(\\):\\1\\.once\\("show",\\2\\)\\)\\}\\)`, "g"));
-  const windowMode = windowModeContract(source);
-  if (!background || !state || !startup || !trayReady || !traySetup || !first || !last || !maximize || !windowMode ||
-      first[4] !== background[2] || first[5] !== background[1] ||
-      last[2] !== first[1] || last[3] !== first[4] || last[4] !== first[5] ||
-      source.split(launchBackground).length !== EXPECTED_LAUNCH_PARTS ||
-      source.split(`background:${launchBackground}`).length !== 3 ||
-      source.split(`shouldShow:()=>!${launchBackground}`).length !== 3) {
+  const activate = unique(source, new RegExp(`${ID}\\.app\\.on\\("activate",\\(\\)=>\\{if\\(!${ID}\\)\\{`, "g"));
+  if (!contracts || !reveal || !traySetup || !activate) {
     console.warn("WARN: Start minimized to tray startup contract missing or ambiguous");
     return source;
   }
-  const windowModeEnd = findMatchingBrace(source, source.indexOf("{", windowMode.index));
-  const windowModeBody = source.slice(windowMode.index, windowModeEnd + 1);
-  const deferredMode = `if(!this.shouldShowPrimaryWindow()&&!${windowMode[3]}.isVisible())return void ${windowMode[3]}.once("show",()=>this.setPrimaryWindowMode(${windowMode[1]},${windowMode[2]}));`;
-  if (!unique(windowModeBody, new RegExp(`let ${ID}="onboarding"!==${escapeRegExp(windowMode[2])}\\.mode\\?null:`, "g")) ||
-      windowModeBody.split(deferredMode).length !== 2 ||
-      !windowModeBody.includes(`this.showPrimaryWindow(${windowMode[3]})`) ||
-      !windowModeBody.includes("this.windowManager.syncPrimaryMinimumSize()")) {
-    console.warn("WARN: Start minimized to tray window mode contract missing or ambiguous");
-    return source;
-  }
-  const activations = unique(source, new RegExp(`(${ID})=async\\((${ID}),(${ID})\\)=>\\{try\\{${first[2]}\\.hotkeyWindowLifecycleManager\\.hide\\(\\)`, "g"));
-  const trayActivation = unique(source, new RegExp(`(${ID})=async\\((${ID}),(${ID})\\)=>\\{let ${ID}=await \\(async\\(${ID},${ID}\\)=>\\{if\\(!(${ID})\\)return null;${first[2]}\\.hotkeyWindowLifecycleManager\\.hide\\(\\)`, "g"));
-  const queuedActivation = unique(source, new RegExp(`if\\(${ID}\\.deepLinks\\.queueProcessArgs\\(${ID}\\)\\)\\{(${ID})&&${activations?.[1] ?? "__missing"}\\(\\);return\\}`, "g"));
-  const interactive = unique(source, new RegExp(`${escapeRegExp(owner)}\\.onInteractiveLaunch=\\(\\)=>\\{null==${first[1]}\\|\\|${first[1]}\\.isDestroyed\\(\\)\\|\\|${first[4]}\\(${first[1]}\\),`, "g"));
-  if (!activations || !trayActivation || !queuedActivation || !interactive) {
-    console.warn("WARN: Start minimized to tray activation contract missing or ambiguous");
-    return source;
-  }
-  let patched = source.replace(state[0], state[0] +
-    preferenceDeclaration(state[1]));
-  patched = patched.replace(background[0],
-    `console.info(\`[start-minimized-to-tray] startup preference\`,codexLinuxStartMinimizedPreferences);${background[0]}`);
-  patched = patched.replace(traySetup[0],
-    `;let codexLinuxStartMinimizedTraySetup=(${traySetup[1]}||"linux"===process.platform)?${traySetup[2]}():null;`);
-  patched = patched.replace(first[0],
-    trayReadinessStatement(first[2], trayReady[1]) + first[0]);
-  // Reuse upstream's background creation, attribution, and progress-window
-  // guards, leaving its actual background-launch lifecycle state untouched.
-  // EXPECTED_LAUNCH_PARTS rejects additional references rather than patching
-  // an unverified consumer.
-  patched = patched.replaceAll(launchBackground, `(${launchBackground}||codexLinuxStartMinimized)`);
-  patched = patched.replace(windowMode[0], windowMode[0] + hiddenWindowModeBody(...windowMode.slice(1, 4)));
-  const clearHidden = `codexLinuxStartMinimized=!1;${first[2]}.windowManager.codexLinuxStartMinimized=!1;`;
-  // Upstream second-instance activation is already usable before host ready.
-  // Tray navigation still needs its explicit exception for our hidden window.
-  patched = patched.replace(activations[0], activations[0].replace("=>{", `=>{${clearHidden}`));
-  patched = patched.replace(trayActivation[0], trayActivation[0]
-    .replace("=>{", `=>{${clearHidden}`)
-    .replace(`if(!${trayActivation[4]})`, `if(!${trayActivation[4]}&&(!codexLinuxStartMinimizedRequested||${first[2]}.getPrimaryWindow()==null))`));
-  patched = patched.replace(queuedActivation[0], queuedActivation[0]
-    .replace(`${queuedActivation[1]}&&`, `(${queuedActivation[1]}||codexLinuxStartMinimizedRequested)&&`));
-  patched = patched.replace(interactive[0], interactive[0].replace("=>{", `=>{${clearHidden}`));
+  const { state, startup, owner, clearHidden, readiness, shouldShow, windowMode } = contracts;
+  // Function replacements keep `$`-named minified bindings literal.
+  const edits = [
+    [state[0], state[0] + preferenceDeclaration(state[1])],
+    [traySetup[0], traySetupSource(traySetup[1], traySetup[2])],
+    [reveal[0], `${readiness}(${owner}.isBackgroundLaunch||codexLinuxStartMinimized)||${reveal[1]}(!${reveal[2]}),` +
+      `${owner}.onInteractiveLaunch=()=>{${clearHidden}${reveal[1]}()}`],
+    [startup[0], shouldShow],
+    [windowMode[0], windowMode[0] + hiddenWindowModeBody(...windowMode.slice(1, 4))],
+    [activate[0], activate[0].replace("=>{", `=>{${clearHidden}`)],
+  ];
+  const patched = edits.reduce((current, [from, to]) => current.replace(from, () => to), source);
   // rspack chunks are CommonJS files; these helpers become chunk-scoped
   // declarations visible to the startup module factory below them.
-  return installFetchRoute(`${codexLinuxStartMinimizedRoute.toString()}\n${codexLinuxStartMinimizedAutostart.toString()}\n${codexLinuxStartMinimizedPreference.toString()}\n${codexLinuxStartMinimizedTrayReady.toString()}\n${patched}`);
+  return installRoute(`${HELPERS.join("\n")}\n${patched}`);
 }
 
 const MEMBER = `${ID}(?:\\.${ID})*`;
@@ -398,7 +332,7 @@ function factoryImports(factory, source, name) {
 }
 
 function settingsContract(source) {
-  const owner = unique(source, new RegExp(`function (${ID})\\((${ID})\\)\\{let [^;]*?\\{platform:(${ID})\\}=\\(0,(${MEMBER})\\)\\(\\),.{0,200}?(${ID})=\\(0,${MEMBER}\\)\\(${MEMBER}\\.macMenuBarEnabled\\);if\\("macOS"!==\\3\\)return null;`, "g"));
+  const owner = unique(source, new RegExp(`function (${ID})\\((${ID})\\)\\{let [^;]*?\\{platform:(${ID})\\}=(${MEMBER})\\(\\),.{0,200}?(${ID})=${MEMBER}\\(${MEMBER}\\.macMenuBarEnabled\\);if\\("macOS"!==\\3\\)return null;`, "g"));
   const factories = owner && webpackModuleFactories(source);
   const factory = factories?.find(({ open, end }) => open < owner.index && end > owner.index);
   if (!factory) return null;
@@ -408,7 +342,7 @@ function settingsContract(source) {
   const row = unique(body, new RegExp(`\\(0,(${ID})\\.jsx\\)\\((${MEMBER}),\\{entry:${MEMBER},description:${ID},control:${ID}\\}\\)`, "g"));
   const toggle = unique(body, new RegExp(`\\(0,${ID}\\.jsx\\)\\((${MEMBER}),\\{checked:${ID},onChange:${ID},ariaLabel:${ID}\\}\\)`, "g"));
   const intlUse = unique(body, new RegExp(`(${ID})\\.formatMessage\\(\\{id:"settings\\.general\\.macMenuBar\\.ariaLabel"`, "g"));
-  const intl = intlUse && unique(body, new RegExp(`(?<![\\w$.])${escapeRegExp(intlUse[1])}=\\(0,(${MEMBER})\\)\\(\\)`, "g"));
+  const intl = intlUse && unique(body, new RegExp(`(?<![\\w$.])${escapeRegExp(intlUse[1])}=(${MEMBER})\\(\\)`, "g"));
   const factorySource = source.slice(factory.open, factory.end + 1);
   const reactUses = [...factorySource.matchAll(new RegExp(`\\(0,(${ID})\\.use(?:State|Effect)\\)\\(`, "g"))].map((match) => match[1]);
   const react = reactUses.length > 0 && reactUses.every((name) => name === reactUses[0]) ? reactUses[0] : null;
@@ -424,10 +358,11 @@ function settingsContract(source) {
   return { ownerEnd, factoryEnd: factory.end, renders, row: row[2], toggle: toggle[1], react, platformHook: owner[4], jsx, intlHook: intl[1] };
 }
 
-// Self-contained webview client for this feature's main-process route. It
-// mirrors the upstream view-message transport and response channel.
+// Self-contained webview client for this feature's main-process view
+// message. It posts through the upstream view bridge and listens on the
+// window message channel that inline view messages are delivered to.
 function settingsPostSource() {
-  return `function ${POST_FUNCTION}(codexLinuxBody){let codexLinuxState=globalThis.codexLinuxStartMinimizedRequests;if(codexLinuxState==null){codexLinuxState={sequence:0,pending:new Map};globalThis.codexLinuxStartMinimizedRequests=codexLinuxState;window.addEventListener("message",codexLinuxEvent=>{let codexLinuxData=codexLinuxEvent?.data;if(codexLinuxData==null||"object"!=typeof codexLinuxData||"fetch-response"!==codexLinuxData.type)return;let codexLinuxEntry=codexLinuxState.pending.get(codexLinuxData.requestId);if(codexLinuxEntry==null)return;codexLinuxState.pending.delete(codexLinuxData.requestId);clearTimeout(codexLinuxEntry.timer);if("success"===codexLinuxData.responseType){let codexLinuxParsed=null;try{codexLinuxParsed=codexLinuxData.bodyJsonString?JSON.parse(codexLinuxData.bodyJsonString):null}catch{}codexLinuxEntry.resolve(codexLinuxParsed)}else codexLinuxEntry.reject(Error(codexLinuxData.error||"Could not reach the startup preference service"))})}let codexLinuxRequestId="codex-linux-start-minimized-"+Date.now()+"-"+ ++codexLinuxState.sequence;return new Promise((codexLinuxResolve,codexLinuxReject)=>{let codexLinuxTimer=setTimeout(()=>{codexLinuxState.pending.delete(codexLinuxRequestId);codexLinuxReject(Error("Timed out reading the startup preference"))},1e4);codexLinuxState.pending.set(codexLinuxRequestId,{resolve:codexLinuxResolve,reject:codexLinuxReject,timer:codexLinuxTimer});let codexLinuxPayload={type:"fetch",requestId:codexLinuxRequestId,method:"POST",url:${JSON.stringify(ROUTE_URL)},body:JSON.stringify(codexLinuxBody)},codexLinuxBridge=window.electronBridge,codexLinuxMessage=new CustomEvent("codex-message-from-view",{detail:codexLinuxPayload});if(codexLinuxBridge?.sendMessageFromView){codexLinuxMessage.__codexForwardedViaBridge=!0;codexLinuxBridge.sendMessageFromView(codexLinuxPayload).catch(()=>{})}window.dispatchEvent(codexLinuxMessage)})}`;
+  return `function ${POST_FUNCTION}(codexLinuxBody){let codexLinuxState=globalThis.codexLinuxStartMinimizedRequests;if(codexLinuxState==null){codexLinuxState={sequence:0,pending:new Map};globalThis.codexLinuxStartMinimizedRequests=codexLinuxState;window.addEventListener("message",codexLinuxEvent=>{let codexLinuxData=codexLinuxEvent?.data;if(codexLinuxData==null||"object"!=typeof codexLinuxData||${JSON.stringify(RESPONSE_TYPE)}!==codexLinuxData.type)return;let codexLinuxEntry=codexLinuxState.pending.get(codexLinuxData.requestId);if(codexLinuxEntry==null)return;codexLinuxState.pending.delete(codexLinuxData.requestId);clearTimeout(codexLinuxEntry.timer);if("success"===codexLinuxData.responseType){let codexLinuxParsed=null;try{codexLinuxParsed=codexLinuxData.bodyJsonString?JSON.parse(codexLinuxData.bodyJsonString):null}catch{}codexLinuxEntry.resolve(codexLinuxParsed)}else codexLinuxEntry.reject(Error(codexLinuxData.error||"Could not reach the startup preference service"))})}let codexLinuxRequestId="codex-linux-start-minimized-"+Date.now()+"-"+ ++codexLinuxState.sequence;return new Promise((codexLinuxResolve,codexLinuxReject)=>{let codexLinuxTimer=setTimeout(()=>{codexLinuxState.pending.delete(codexLinuxRequestId);codexLinuxReject(Error("Timed out reading the startup preference"))},1e4);codexLinuxState.pending.set(codexLinuxRequestId,{resolve:codexLinuxResolve,reject:codexLinuxReject,timer:codexLinuxTimer});let codexLinuxPayload={type:${JSON.stringify(REQUEST_TYPE)},requestId:codexLinuxRequestId,body:JSON.stringify(codexLinuxBody)},codexLinuxBridge=window.electronBridge,codexLinuxMessage=new CustomEvent("codex-message-from-view",{detail:codexLinuxPayload});if(codexLinuxBridge?.sendMessageFromView){codexLinuxMessage.__codexForwardedViaBridge=!0;codexLinuxBridge.sendMessageFromView(codexLinuxPayload).catch(()=>{})}window.dispatchEvent(codexLinuxMessage)})}`;
 }
 
 function settingComponent({ row, toggle, react, platformHook, jsx, intlHook }, bootOnly = false) {
@@ -451,7 +386,7 @@ function labelCatalogPatches(extractedDir) {
   const loaders = findWebviewAssetsContaining(extractedDir, LOCALE_LOADER_NEEDLES);
   if (loaders.length !== 1) throw Error("Start minimized to tray locale loader missing or ambiguous");
   const loader = fs.readFileSync(path.join(assetsDir, loaders[0]), "utf8");
-  const entries = [...loader.matchAll(new RegExp(`"\\.\\./locales/([A-Za-z]{2}(?:-(?:[A-Za-z]{2,4}|\\d{3}))?)\\.json":function\\(\\)\\{return (${ID})\\.e\\((\\d+)\\)\\.then\\(\\2\\.(?:t\\.)?bind\\(\\2,"([^"\\\\]+)"(?:,\\d+)?\\)\\)\\}`, "g"))]
+  const entries = [...loader.matchAll(new RegExp(`"\\.\\./locales/([A-Za-z]{2}(?:-(?:[A-Za-z]{2,4}|\\d{3}))?)\\.json":function\\(\\)\\{return (${ID})\\.e\\((\\d+)\\)\\.then\\(\\(\\)=>\\2\\("([^"\\\\]+)"\\)\\)\\}`, "g"))]
     .map(([, locale, , chunk, moduleId]) => ({ locale, chunk, moduleId }));
   if (entries.length === 0 || entries.length !== loader.split('"../locales/').length - 1) {
     throw Error("Start minimized to tray locale loader contract missing or ambiguous");
@@ -555,7 +490,7 @@ function applySettingsPatch(extractedDir) {
 }
 
 module.exports = {
-  SETTINGS_KEY, BOOT_ONLY_SETTINGS_KEY, ROUTE_URL, applyMainPatch, applySettingsPatch, settingsContract, settingComponent,
+  SETTINGS_KEY, BOOT_ONLY_SETTINGS_KEY, REQUEST_TYPE, RESPONSE_TYPE, applyMainPatch, applySettingsPatch, settingsContract, settingComponent,
   settingsPostSource, codexLinuxStartMinimizedRoute,
   codexLinuxStartMinimizedTrayReady, codexLinuxStartMinimizedAutostart, codexLinuxStartMinimizedPreference,
   LABEL_IDS, LABEL_TRANSLATIONS, DESCRIPTION_IDS, DESCRIPTION_TRANSLATIONS,

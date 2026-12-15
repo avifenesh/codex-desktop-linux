@@ -41,13 +41,10 @@ const REGISTRY = `globalThis[Symbol.for(${JSON.stringify(REGISTRY_KEY)})]`;
 const SPAN_START = "/*codex-linux-selected-text-more-details:+*/";
 const SPAN_REPLACE = "/*codex-linux-selected-text-more-details:~";
 const SPAN_END = "/*codex-linux-selected-text-more-details:-*/";
-const NORMALIZE_SPAN_START = "/*codex-linux-selected-text-more-details-normalize:+*/";
-const NORMALIZE_SPAN_REPLACE = "/*codex-linux-selected-text-more-details-normalize:~";
-const NORMALIZE_SPAN_END = "/*codex-linux-selected-text-more-details-normalize:-*/";
 const IDENT = "[A-Za-z_$][\\w$]*";
 const MEMBER = `${IDENT}\\.${IDENT}`;
-const PARENT_CACHE_SIZE = 18;
-const LEAF_CACHE_SIZE = 8;
+const PARENT_CACHE_SIZE = 20;
+const LEAF_CACHE_SIZE = 9;
 const KEYWORDS = new Set(("break case catch class const continue debugger default delete do else export extends false " +
   "finally for function if import in instanceof let new null of return super switch this throw true try typeof var " +
   "void while with yield async await undefined").split(" "));
@@ -72,15 +69,10 @@ function replacementSpan(original, text) {
   return `${SPAN_REPLACE}${original}*/${text}${SPAN_END}`;
 }
 
-function normalizationSpan(text) {
-  return `${NORMALIZE_SPAN_START}${text}${NORMALIZE_SPAN_END}`;
-}
-
-function normalizationReplacementSpan(original, text) {
-  return `${NORMALIZE_SPAN_REPLACE}${Buffer.from(original).toString("base64")}*/${text}${NORMALIZE_SPAN_END}`;
-}
-
-function restoreLayer(source, insertMarker, replaceMarker, endMarker, encoded) {
+function restoreUpstream(source) {
+  const insertMarker = SPAN_START;
+  const replaceMarker = SPAN_REPLACE;
+  const endMarker = SPAN_END;
   let result = "";
   let cursor = 0;
   for (;;) {
@@ -104,20 +96,10 @@ function restoreLayer(source, insertMarker, replaceMarker, endMarker, encoded) {
       const close = source.indexOf("*/", start + replaceMarker.length);
       if (close < 0 || close > end) throw new Error("Malformed selected-text More details replacement");
       const original = source.slice(start + replaceMarker.length, close);
-      result += encoded ? Buffer.from(original, "base64").toString() : original;
+      result += original;
     }
     cursor = end + endMarker.length;
   }
-}
-
-// Remove the runtime feature edits before the current-release normalization
-// layer. A feature insertion can intentionally contain a copied constructor
-// with normalization spans; deleting that outer insertion deletes the copy,
-// while the original constructor's independent normalization span is restored
-// by the second pass.
-function restoreUpstream(source) {
-  const withoutFeature = restoreLayer(source, SPAN_START, SPAN_REPLACE, SPAN_END, false);
-  return restoreLayer(withoutFeature, NORMALIZE_SPAN_START, NORMALIZE_SPAN_REPLACE, NORMALIZE_SPAN_END, true);
 }
 
 function hasPatchSpans(source) {
@@ -395,16 +377,13 @@ function quickChatContract(source, modules) {
   const capability = uniqueMatch(factory.source,
     `if\\(!${scope}\\.get\\((${MEMBER}),\\{name:"chatgpt\\.quick-chat"\\}\\)\\.isCapable\\)return;`,
     "Quick Chat capability")[1];
-  const normalizationPrefix = `${escapeRegExp(NORMALIZE_SPAN_REPLACE)}[A-Za-z0-9+/=]+\\*/`;
-  const normalizationEnd = escapeRegExp(NORMALIZE_SPAN_END);
   const constructor = uniqueMatch(factory.source,
-    `\\((?:${normalizationPrefix})?function\\((${IDENT}),\\{conversationId:${IDENT}=\\(0,${MEMBER}\\)\\(\\),contextSourceThread:${IDENT}=null,` +
+    `\\(function\\((${IDENT}),\\{conversationId:${IDENT}=${MEMBER}\\(\\),contextSourceThread:${IDENT}=null,` +
       `projectId:${IDENT}=null,projectName:${IDENT}=null,preservePreviousSession:${IDENT}=!1,pageOwnerKey:${IDENT},previewSession:${IDENT}\\}=\\{\\}\\)\\{`,
     "Quick Chat session constructor");
   const constructorStart = factory.start + constructor.index + constructor[0].indexOf("function");
   const create = functionAt(source, constructorStart);
-  const afterCreate = source.slice(create.end).replace(new RegExp(`^${normalizationEnd}`, "u"), "");
-  if (!afterCreate.startsWith(`)(${factoryHeader[2]},{contextSourceThread:`)) {
+  if (!source.slice(create.end).startsWith(`)(${factoryHeader[2]},{contextSourceThread:`)) {
     throw new Error("Quick Chat session constructor call drifted");
   }
   // The constructor reads the previous session atom, then writes the new
@@ -414,7 +393,7 @@ function quickChatContract(source, modules) {
     "Quick Chat session atom")[2];
   const host = uniqueMatch(factory.source, `hostId:${IDENT}\\.get\\((${MEMBER}),${IDENT}\\)`, "source host atom")[1];
   const visibility = uniqueMatch(factory.source,
-    `(${IDENT})\\(${scope},!1\\),\\(0,${MEMBER}\\)\\(${scope},\\{action:${MEMBER}\\.CODEX_QUICK_CHAT_LIFECYCLE_ACTION_OPENED`,
+    `(${IDENT})\\(${scope},!1\\),${MEMBER}\\(${scope},\\{action:${MEMBER}\\.CODEX_QUICK_CHAT_LIFECYCLE_ACTION_OPENED`,
     "Quick Chat visibility helper")[1];
   const context = containingFunction(source,
     "Reply to the user query using the following additional context from their Codex conversation:", quick.start, quick.end);
@@ -427,7 +406,7 @@ function quickChatContract(source, modules) {
   const params = new RegExp(`^function ${escapeRegExp(owner.name)}\\((${IDENT}),(${IDENT})\\)$`, "u").exec(ownerParams);
   if (
     params == null ||
-    !owner.source.endsWith(`}(${params[1]},{isBackgroundSubagentsEnabled:!0,sourceThread:${params[2]}})}`)
+    !owner.source.endsWith(`}(${params[1]},{sourceThread:${params[2]}})}`)
   ) {
     throw new Error("Quick Chat source-context helper drifted");
   }
@@ -458,17 +437,17 @@ function quickChatContract(source, modules) {
 }
 
 function nativeSubmissionContract(source, modules) {
-  const lockPattern = `(${IDENT})=(${IDENT})\\.get\\((${MEMBER}),(${IDENT})\\),(${IDENT})=\\(0,(${MEMBER})\\)\\(\\1\\);` +
+  const lockPattern = `(${IDENT})=(${IDENT})\\.get\\((${MEMBER}),(${IDENT})\\),(${IDENT})=(${MEMBER})\\(\\1\\);` +
     `if\\(\\2\\.get\\((${MEMBER}),\\4\\)\\|\\|\\2\\.get\\((${MEMBER}),\\4\\)\\|\\|\\5&&null==${IDENT}\\)return!1;` +
-    `let (${IDENT})=\\2\\.get\\((${MEMBER}),\\4\\);\\2\\.set\\(\\7,\\4,!0\\)`;
-  const followers = modulesContaining(source, modules, ["submitChatGPTCompletion)("])
+    `let (${IDENT})=\\2\\.get\\((${MEMBER}),\\4\\),${IDENT}=[^;]{1,400};\\2\\.set\\(\\7,\\4,!0\\)`;
+  const followers = modulesContaining(source, modules, [".submitChatGPTCompletion("])
     .filter((module) => new RegExp(lockPattern, "u").test(moduleSource(source, module)));
   if (followers.length !== 1) throw new Error(`Expected one native ChatGPT follow-up module, found ${followers.length}`);
   const follow = followers[0];
   const followText = moduleSource(source, follow);
   const lock = uniqueMatch(followText, lockPattern, "ChatGPT native submission locks");
   const sendCall = uniqueMatch(followText,
-    `await \\(0,(${IDENT})\\.submitChatGPTCompletion\\)\\(${escapeRegExp(lock[2])},\\{` +
+    `await (${IDENT})\\.submitChatGPTCompletion\\(${escapeRegExp(lock[2])},\\{` +
       `[\\s\\S]{0,1600}?model:${escapeRegExp(lock[9])}\\.slug,` +
       `[\\s\\S]{0,1600}?thinkingEffort:${escapeRegExp(lock[9])}\\.thinkingEffort,`,
     "ChatGPT native submission call");
@@ -488,7 +467,7 @@ function nativeSubmissionContract(source, modules) {
   const rest = uniqueMatch(send.source, `,\\.\\.\\.(${IDENT})\\}\\)\\{`,
     "ChatGPT submission rest input")[1];
   const delegate = uniqueMatch(send.source,
-    `await \\(0,(${IDENT})\\.${IDENT}\\)\\(${escapeRegExp(lock[2])},\\{\\.\\.\\.${escapeRegExp(rest)},`,
+    `await (${IDENT})\\.${IDENT}\\(${escapeRegExp(lock[2])},\\{\\.\\.\\.${escapeRegExp(rest)},`,
     "ChatGPT submission delegate");
   const dispatchId = requiredModuleId(source, sendModule, delegate[1]);
   const dispatchModule = modules.find((module) => module.id === dispatchId);
@@ -500,7 +479,8 @@ function nativeSubmissionContract(source, modules) {
   // The native sender no longer normalizes gizmoEditor with `??`. Locate the
   // nested dispatch owner through the unique response-acceptance resolution,
   // not the same property in the outer sender's argument destructure.
-  const acceptancePattern = /\.isEventStream&&[A-Za-z_$][\w$]*\.requireResponseAcceptance[^;]{0,100}\?\.resolve\(null\)/u;
+  const acceptancePattern =
+    /\.isEventStream&&null==[A-Za-z_$][\w$]*&&\([A-Za-z_$][\w$]*\.requireResponseAcceptance[^;]{0,100}\?\.resolve\(null\)/u;
   const dispatches = functionsContainingMarker(source, "requireResponseAcceptance", dispatchModule.start, dispatchModule.end)
     .filter((owner) => acceptancePattern.test(owner.source));
   if (dispatches.length !== 1) {
@@ -661,25 +641,25 @@ function overlayContract(source, modules, toolbarCopies) {
   const text = moduleSource(source, module);
   const leafHeader = uniqueMatch(text,
     `function (${IDENT})\\(${IDENT}\\)\\{let (?:${IDENT},)*(${IDENT})=\\(0,${IDENT}\\.c\\)\\((\\d+)\\),` +
-      `\\{onAddResponseTextAnnotation:(${IDENT}),onOpenSideChat:(${IDENT}),targetContainerRefs:${IDENT},` +
-      `targetSelector:${IDENT}\\}=${IDENT},(${IDENT})=\\(0,${MEMBER}\\)\\(\\);`,
+      `\\{onAddResponseTextAnnotation:(${IDENT}),onOpenSideChat:(${IDENT}),readAloudConversationId:(${IDENT}),` +
+      `targetContainerRefs:${IDENT},targetSelector:${IDENT}\\}=${IDENT},(${IDENT})=${MEMBER}\\(\\);`,
     "Codex selected-text overlay");
   const leaf = functionAt(source, module.start + leafHeader.index);
   const parentHeader = uniqueMatch(text,
     `function (${IDENT})\\(${IDENT}\\)\\{let (?:${IDENT},)*(${IDENT})=\\(0,${IDENT}\\.c\\)\\((\\d+)\\),` +
       `\\{actions:${IDENT},canOpenSideChat:${IDENT},scopeToThread:${IDENT},targetSelector:${IDENT}\\}=${IDENT},` +
-      `(${IDENT})=\\(0,${MEMBER}\\)\\(${MEMBER}\\)[,;]`,
+      `(${IDENT})=${MEMBER}\\(${MEMBER}\\)[,;]`,
     "Codex overlay scope");
   const parent = functionAt(source, module.start + parentHeader.index);
   const parentCache = escapeRegExp(parentHeader[2]);
   const scope = escapeRegExp(parentHeader[4]);
   const sourceId = uniqueMatch(parent.source,
-    `${parentCache}\\[2\\]!==${scope}\\?\\((${IDENT})=\\(0,${MEMBER}\\)\\(${scope}\\),${parentCache}\\[2\\]=${scope},` +
+    `${parentCache}\\[2\\]!==${scope}\\?\\((${IDENT})=${MEMBER}\\(${scope}\\),${parentCache}\\[2\\]=${scope},` +
       `${parentCache}\\[3\\]=\\1\\):\\1=${parentCache}\\[3\\];let (${IDENT})=\\1[,;]`,
     "Codex source conversation getter")[2];
   const leafJsx = uniqueMatch(parent.source,
     `((?:${parentCache}\\[\\d+\\]!==${IDENT}\\|\\|)*${parentCache}\\[\\d+\\]!==${IDENT})\\?\\((${IDENT})=` +
-      `\\(0,${MEMBER}\\)\\(${escapeRegExp(leafHeader[1])},\\{onAddResponseTextAnnotation:${IDENT},` +
+      `\\(0,${MEMBER}\\)\\(${escapeRegExp(leafHeader[1])},\\{readAloudConversationId:${IDENT},onAddResponseTextAnnotation:${IDENT},` +
       `onOpenSideChat:${IDENT},targetContainerRefs:${IDENT},targetSelector:${IDENT}\\}\\),` +
       `((?:${parentCache}\\[\\d+\\]=${IDENT},)+)${parentCache}\\[\\d+\\]=\\2\\)`,
     "Codex overlay leaf render");
@@ -687,19 +667,23 @@ function overlayContract(source, modules, toolbarCopies) {
   const leafCache = escapeRegExp(leafHeader[2]);
   const add = escapeRegExp(leafHeader[4]);
   const side = escapeRegExp(leafHeader[5]);
-  const zoom = escapeRegExp(leafHeader[6]);
-  const leafGuard = uniqueMatch(leaf.source, `return null==${add}&&null==${side}\\?null:`, "overlay leaf guard");
+  const readAloud = escapeRegExp(leafHeader[6]);
+  const zoom = escapeRegExp(leafHeader[7]);
+  const leafGuard = uniqueMatch(leaf.source, `return null==${add}&&null==${side}&&null==${readAloud}\\?null:`,
+    "overlay leaf guard");
   const leafDependencies = uniqueMatch(leaf.source,
-    `${leafCache}\\[0\\]!==${add}\\|\\|${leafCache}\\[1\\]!==${side}\\|\\|${leafCache}\\[2\\]!==${zoom}\\?`,
+    `${leafCache}\\[0\\]!==${add}\\|\\|${leafCache}\\[1\\]!==${side}\\|\\|${leafCache}\\[2\\]!==${readAloud}\\|\\|` +
+      `${leafCache}\\[3\\]!==${zoom}\\?`,
     "overlay leaf memo dependencies");
   const leafAssignments = uniqueMatch(leaf.source,
-    `${leafCache}\\[0\\]=${add},${leafCache}\\[1\\]=${side},${leafCache}\\[2\\]=${zoom},`,
+    `${leafCache}\\[0\\]=${add},${leafCache}\\[1\\]=${side},${leafCache}\\[2\\]=${readAloud},${leafCache}\\[3\\]=${zoom},`,
     "overlay leaf memo assignments");
   const selection = uniqueMatch(leaf.source,
-    `let\\{portalTarget:${IDENT},rect:${IDENT},selectedText:(${IDENT}),selectionRange:${IDENT},target:(${IDENT})\\}=`,
+    `let\\{rect:${IDENT},selectedText:(${IDENT}),selectionRange:(${IDENT}),target:(${IDENT})\\}=`,
     "Codex selection text and source target");
   const toolbar = uniqueMatch(leaf.source,
-    `\\(0,${MEMBER}\\)\\((${IDENT})\\.(${IDENT}),\\{selectedText:${escapeRegExp(selection[1])},onAddSelectedText:`,
+    `\\(0,${MEMBER}\\)\\((${IDENT})\\.(${IDENT}),\\{selectedText:${escapeRegExp(selection[1])},` +
+      `selectionRange:${escapeRegExp(selection[2])},readReplyAction:`,
     "selected-text toolbar render");
 
   // The toolbar renders the upstream onMoreDetails action. Its owner module
@@ -722,7 +706,7 @@ function overlayContract(source, modules, toolbarCopies) {
       throw new Error("Selected-text toolbar export drifted");
     }
     const hook = uniqueMatch(ownerText,
-      `(${IDENT})=\\(0,(${IDENT})\\.(${IDENT})\\)\\(\\)[\\s\\S]{0,1800}?\\1\\.formatMessage\\(\\{id:"selectedTextOverlay\\.`,
+      `(?<![\\w$.])(${IDENT})=(${IDENT})\\.(${IDENT})\\(\\)[\\s\\S]{0,1800}?\\1\\.formatMessage\\(\\{id:"selectedTextOverlay\\.`,
       "selected-text localization hook");
     intlIds.add(`${requiredModuleId(copy.source, copy.module, hook[2])}\u0000${hook[3]}`);
   }
@@ -731,8 +715,8 @@ function overlayContract(source, modules, toolbarCopies) {
   return { module, requireName: assertRequireVisible(source, module), parent, leaf,
     parentCacheName: parentHeader[2], parentCacheSize: Number(parentHeader[3]), scope: parentHeader[4], sourceId,
     leafName: leafHeader[1], leafCacheName: leafHeader[2], leafCacheSize: Number(leafHeader[3]),
-    leafJsx, parentReturn, leafGuard, leafDependencies, leafAssignments, target: selection[2],
-    selectedText: selection[1], intl: `${OVERLAY_INTL}.${intlExport}`, intlId };
+    leafJsx, parentReturn, leafGuard, leafDependencies, leafAssignments, target: selection[3],
+    selectedText: selection[1], selectionRange: selection[2], intl: `${OVERLAY_INTL}.${intlExport}`, intlId };
 }
 
 function overlayEdits(source, contract) {
@@ -756,18 +740,18 @@ function overlayEdits(source, contract) {
     `defaultMessage:"Tell me more about this",description:"Prompt sent to Quick Chat for selected response text"}),` +
     `codexLinuxTargetedReplyLabel=codexLinuxIntl.formatMessage({id:"selectedTextOverlay.targetedReplyLabel",` +
     `defaultMessage:"Selected text",description:"Label for selected response text sent to Quick Chat"}),codexLinuxMoreDetails;` +
-    `${cache}[18]!==${scope}||${cache}[19]!==${sourceId}||${cache}[20]!==codexLinuxPrompt||` +
-    `${cache}[21]!==codexLinuxTargetedReplyLabel?(codexLinuxMoreDetails=${ACTION_HELPER}(${scope},${sourceId},` +
-    `codexLinuxPrompt,codexLinuxTargetedReplyLabel),${cache}[18]=${scope},${cache}[19]=${sourceId},` +
-    `${cache}[20]=codexLinuxPrompt,${cache}[21]=codexLinuxTargetedReplyLabel,${cache}[22]=codexLinuxMoreDetails):` +
-    `codexLinuxMoreDetails=${cache}[22];`;
+    `${cache}[${PARENT_CACHE_SIZE}]!==${scope}||${cache}[${PARENT_CACHE_SIZE + 1}]!==${sourceId}||${cache}[${PARENT_CACHE_SIZE + 2}]!==codexLinuxPrompt||` +
+    `${cache}[${PARENT_CACHE_SIZE + 3}]!==codexLinuxTargetedReplyLabel?(codexLinuxMoreDetails=${ACTION_HELPER}(${scope},${sourceId},` +
+    `codexLinuxPrompt,codexLinuxTargetedReplyLabel),${cache}[${PARENT_CACHE_SIZE}]=${scope},${cache}[${PARENT_CACHE_SIZE + 1}]=${sourceId},` +
+    `${cache}[${PARENT_CACHE_SIZE + 2}]=codexLinuxPrompt,${cache}[${PARENT_CACHE_SIZE + 3}]=codexLinuxTargetedReplyLabel,${cache}[${PARENT_CACHE_SIZE + 4}]=codexLinuxMoreDetails):` +
+    `codexLinuxMoreDetails=${cache}[${PARENT_CACHE_SIZE + 4}];`;
   insert(at(contract.parent, contract.parentReturn.index + 1), setup);
   const jsx = contract.leafJsx;
-  insert(at(contract.parent, jsx.index + jsx[1].length), `||${cache}[23]!==codexLinuxMoreDetails`);
-  const leafProps = jsx[0].indexOf("{onAddResponseTextAnnotation:") + 1;
+  insert(at(contract.parent, jsx.index + jsx[1].length), `||${cache}[${PARENT_CACHE_SIZE + 5}]!==codexLinuxMoreDetails`);
+  const leafProps = jsx[0].indexOf("{readAloudConversationId:") + 1;
   insert(at(contract.parent, jsx.index + leafProps), "onMoreDetails:codexLinuxMoreDetails,");
   const assignments = jsx[0].lastIndexOf(jsx[3]) + jsx[3].length;
-  insert(at(contract.parent, jsx.index + assignments), `${cache}[23]=codexLinuxMoreDetails,`);
+  insert(at(contract.parent, jsx.index + assignments), `${cache}[${PARENT_CACHE_SIZE + 5}]=codexLinuxMoreDetails,`);
 
   const leafCacheSize = `.c)(${LEAF_CACHE_SIZE})`;
   replace(at(contract.leaf, contract.leaf.source.indexOf(leafCacheSize) + 4), String(LEAF_CACHE_SIZE),
@@ -777,9 +761,10 @@ function overlayEdits(source, contract) {
   const guard = contract.leafGuard;
   insert(at(contract.leaf, guard.index + guard[0].length - "?null:".length), "&&null==codexLinuxMoreDetails");
   const dependencies = contract.leafDependencies;
-  insert(at(contract.leaf, dependencies.index + dependencies[0].length - 1), `||${leafCache}[8]!==codexLinuxMoreDetails`);
-  insert(at(contract.leaf, contract.leafAssignments.index), `${leafCache}[8]=codexLinuxMoreDetails,`);
-  const toolbar = contract.leaf.source.indexOf(`{selectedText:${contract.selectedText},onAddSelectedText:`) +
+  insert(at(contract.leaf, dependencies.index + dependencies[0].length - 1), `||${leafCache}[${LEAF_CACHE_SIZE}]!==codexLinuxMoreDetails`);
+  insert(at(contract.leaf, contract.leafAssignments.index), `${leafCache}[${LEAF_CACHE_SIZE}]=codexLinuxMoreDetails,`);
+  const toolbar = contract.leaf.source.indexOf(
+    `{selectedText:${contract.selectedText},selectionRange:${contract.selectionRange},readReplyAction:`) +
     `{selectedText:${contract.selectedText},`.length;
   insert(at(contract.leaf, toolbar), `onMoreDetails:null!=codexLinuxMoreDetails&&codexLinuxMoreDetails.available()?` +
     `codexLinuxSelection=>codexLinuxMoreDetails.open(codexLinuxSelection,${contract.target}.innerText):void 0,`);
@@ -932,4 +917,4 @@ const descriptors = [{
 module.exports = { RUNTIME_MARKER, OVERLAY_MARKER, BINDINGS_EXPORT, OPEN_EXPORT, AVAILABLE_EXPORT, DIAGNOSTICS_EXPORT,
   ACTION_HELPER, REGISTRY_KEY, NATIVE_TRACE_HELPER_MARKER, enabled, chunkModules, restoreUpstream, runtimeContract,
   overlayContract, runtimeSource, patchUpstream, patchSources, applySelectedTextMoreDetails, descriptors,
-  hasPatchSpans, normalizationSpan, normalizationReplacementSpan };
+  hasPatchSpans };
