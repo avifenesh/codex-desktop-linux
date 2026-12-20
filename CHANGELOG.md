@@ -5,6 +5,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Sync Computer Use 0.7.73. GNOME Wayland verifies element positions against
+  window and monitor geometry before clicking or scrolling. Screenshots try
+  the Shell extension first and use a private directory for each capture.
+
 - Sync the embedded Computer Use backend to standalone v0.7.72. The crate is
   0.7.72. Umbriel layouts whose outputs use different scales now work: `grim -`
   captures all outputs at the greatest output scale, so window bounds,
