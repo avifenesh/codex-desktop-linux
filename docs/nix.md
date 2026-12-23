@@ -71,6 +71,49 @@ nix run github:ilysenko/codex-desktop-linux#codex-desktop
 nix build .#codex-desktop-computer-use-ui
 ```
 
+### Bundled Codex CLI
+
+`codex-cli` exposes the Codex CLI shipped inside the default `codex-desktop`
+package as `bin/codex`, together with `bin/codex-code-mode-host`. Both are
+links into the Desktop payload, so the terminal CLI and Desktop follow one
+flake pin, and installing both adds nothing to the closure. Used alone, it
+still pulls the full Desktop closure.
+
+```bash
+nix run github:ilysenko/codex-desktop-linux#codex-cli -- --version
+```
+
+With Home Manager's own Codex module:
+
+```nix
+programs.codex.package = inputs.codex-desktop-linux.packages.${pkgs.stdenv.hostPlatform.system}.codex-cli;
+```
+
+The flake output links into the default Desktop build. If the NixOS or Home
+Manager module selects another build (`linuxFeatures`, `computerUseUi`,
+`remoteMobileControl` or `package`), use the module's read-only
+`bundledCliPackage` instead, which links into that build and so adds no second
+Desktop derivation:
+
+```nix
+programs.codex.package = config.programs.codexDesktopLinux.bundledCliPackage;
+```
+
+It is set whether or not the remote-control service is enabled, and it ignores
+`cliPackage` and `remoteControl.package`. When the NixOS module selects Desktop
+and Home Manager runs as a NixOS module, read it from
+`osConfig.programs.codexDesktopLinux.bundledCliPackage`.
+
+Differences from the standalone CLI distribution:
+
+- The version is the one bundled with the pinned official Linux package, not
+  the latest npm or GitHub release; update the flake input to move it.
+- The CLI's own self-update does not apply to a Nix store path.
+- The official Desktop payload does not include a bundled `bwrap` helper, so
+  sandboxing behaves as it does when Desktop launches the same CLI.
+- The Desktop's bundled `rg` stays next to the CLI for its own use and is not
+  added to `bin/`, so it never shadows a user-installed ripgrep.
+
 ## Features
 
 Use the NixOS or Home Manager module and pass explicit feature IDs. Defaults are

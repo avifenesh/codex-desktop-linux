@@ -34,10 +34,8 @@ try {
   throw new Error(`Linux unified Computer Use contract drift: ${error.message}`);
 }
 
-// The app materializes bundled plugin caches, and executor copies of them, by
-// version, not resource contents: bump the suffix whenever the staged scripts or
-// the injected config change.
-manifest.version = manifest.version.replace(/-linux-native\.\d+$/, "") + "-linux-native.9";
+// Bump the version so existing executor caches with untrusted executor paths are rebuilt.
+manifest.version = manifest.version.replace(/-linux-native\.\d+$/, "") + "-linux-native.11";
 fs.mkdirSync(path.join(target, "scripts"), { recursive: true });
 for (const name of ["native-client.mjs", "native-service.mjs", "native-backend-service.mjs", "native-protocol.mjs"]) {
   fs.copyFileSync(path.join(__dirname, name), path.join(target, "scripts", name));

@@ -55,6 +55,8 @@ let
     chmod +x "$out/bin/codex-desktop"
     printf '#!/bin/sh\nexit 0\n' > "$out/opt/codex-desktop/resources/codex"
     chmod +x "$out/opt/codex-desktop/resources/codex"
+    printf '#!/bin/sh\nexit 0\n' > "$out/opt/codex-desktop/resources/codex-code-mode-host"
+    chmod +x "$out/opt/codex-desktop/resources/codex-code-mode-host"
     printf '[Desktop Entry]\nExec=%s/bin/codex-desktop\nActions=new-window;\n\n[Desktop Action new-window]\nName=New Window\nExec=%s/bin/codex-desktop --codex-community-new-window\n' \
       "$out" "$out" > "$out/share/applications/codex-desktop.desktop"
   '';
@@ -107,6 +109,14 @@ let
   nixosDefaultPackage = builtins.head (evalNixOS baseConfig).config.environment.systemPackages;
   homeCliPackage = builtins.head (evalHome (baseConfig // { cliPackage = fakeCli; })).config.home.packages;
   nixosCliPackage = builtins.head (evalNixOS (baseConfig // { cliPackage = fakeCli; })).config.environment.systemPackages;
+  bundledCliOf = evaluated: evaluated.config.programs.codexDesktopLinux.bundledCliPackage;
+  featureBundledCli = import ./bundled-codex-cli.nix {
+    inherit pkgs;
+    desktopPackage = packages.codex-desktop.override { linuxFeatureIds = [ "codex-micro" ]; };
+  };
+  featureConfig = { enable = true; linuxFeatures = [ "codex-micro" ]; };
+  overriddenBundledCli = evaluate:
+    builtins.tryEval (bundledCliOf (evaluate (baseConfig // { bundledCliPackage = fakeCli; }))).drvPath;
   assertionsFail = evaluated: lib.any (item: !item.assertion) evaluated.config.assertions;
   invalidHomeFiles = map (cfg: assertionsFail (evalHome cfg)) invalidEnvironmentFileConfigs;
   invalidNixOSFiles = map (cfg: assertionsFail (evalNixOS cfg)) invalidEnvironmentFileConfigs;
@@ -172,6 +182,30 @@ assert lib.assertMsg
 assert lib.assertMsg
   (homeDefaultPackage.drvPath == fakeDesktop.drvPath && nixosDefaultPackage.drvPath == fakeDesktop.drvPath)
   "the bundled CLI default unexpectedly wrapped a custom Desktop package";
+assert lib.assertMsg
+  ((bundledCliOf (evalHome baseConfig)).drvPath == fakeBundledCli.drvPath
+    && (bundledCliOf (evalNixOS baseConfig)).drvPath == fakeBundledCli.drvPath)
+  "bundledCliPackage did not expose the CLI bundled in the selected Desktop package";
+assert lib.assertMsg
+  ((bundledCliOf (evalHome featureConfig)).drvPath == featureBundledCli.drvPath
+    && (bundledCliOf (evalNixOS featureConfig)).drvPath == featureBundledCli.drvPath
+    && featureBundledCli.drvPath != packages.codex-cli.drvPath)
+  "bundledCliPackage did not follow the module's linuxFeatures selection";
+assert lib.assertMsg
+  ((bundledCliOf (evalHome remoteConfig)).drvPath == fakeBundledCli.drvPath
+    && (bundledCliOf (evalNixOS remoteConfig)).drvPath == fakeBundledCli.drvPath
+    && (bundledCliOf (evalHome (baseConfig // { cliPackage = fakeCli; }))).drvPath == fakeBundledCli.drvPath
+    && (bundledCliOf (evalNixOS (baseConfig // { cliPackage = fakeCli; }))).drvPath == fakeBundledCli.drvPath)
+  "bundledCliPackage followed cliPackage or remoteControl.package";
+assert lib.assertMsg
+  ((bundledCliOf (evalHome { package = fakeDesktop; })).drvPath == fakeBundledCli.drvPath
+    && (bundledCliOf (evalNixOS { package = fakeDesktop; })).drvPath == fakeBundledCli.drvPath
+    && (evalHome { package = fakeDesktop; }).config.home.packages == [ ]
+    && (evalNixOS { package = fakeDesktop; }).config.environment.systemPackages == [ ])
+  "bundledCliPackage was unavailable, or installed Desktop, while the module is disabled";
+assert lib.assertMsg
+  (!(overriddenBundledCli evalHome).success && !(overriddenBundledCli evalNixOS).success)
+  "bundledCliPackage accepted a user definition";
 assert lib.assertMsg
   (!((evalHome baseConfig).config.systemd.user.services ? codex-remote-control)
     && !((evalNixOS baseConfig).config.systemd.user.services ? codex-remote-control))
@@ -259,6 +293,8 @@ assert lib.assertMsg
   "a context-bearing environmentFile was accepted";
 pkgs.runCommand "codex-desktop-module-evaluation" { } ''
   test -x ${fakeBundledCli}/bin/codex
+  test "$(readlink ${fakeBundledCli}/bin/codex)" = ${fakeDesktop}/opt/codex-desktop/resources/codex
+  test "$(readlink ${fakeBundledCli}/bin/codex-code-mode-host)" = ${fakeDesktop}/opt/codex-desktop/resources/codex-code-mode-host
   test "$(${builtins.head bundledHome.home.packages}/bin/codex-desktop)" = "${fakeBundledCli}/bin/codex"
   test "$(${builtins.head bundledNixOS.environment.systemPackages}/bin/codex-desktop)" = "${fakeBundledCli}/bin/codex"
   test "$(${homeCliPackage}/bin/codex-desktop)" = "${fakeCli}/bin/codex"
