@@ -1,7 +1,7 @@
 use crate::windowing::registry::{
-    self, COSMIC_WAYLAND_BACKEND, GNOME_SHELL_EXTENSION_BACKEND, GNOME_SHELL_INTROSPECT_BACKEND,
-    HYPRLAND_BACKEND, I3_BACKEND, KWIN_BACKEND, LABWC_BACKEND, NIRI_BACKEND, UMBRIEL_BACKEND,
-    WLR_FOREIGN_TOPLEVEL_BACKEND, X11_BACKEND,
+    self, COSMIC_WAYLAND_BACKEND, GNOME_ATSPI_BACKEND, GNOME_SHELL_EXTENSION_BACKEND,
+    GNOME_SHELL_INTROSPECT_BACKEND, HYPRLAND_BACKEND, I3_BACKEND, KWIN_BACKEND, LABWC_BACKEND,
+    NIRI_BACKEND, UMBRIEL_BACKEND, WLR_FOREIGN_TOPLEVEL_BACKEND, X11_BACKEND,
 };
 use crate::ydotool;
 use schemars::JsonSchema;
@@ -481,6 +481,9 @@ fn capability_map_with_portal_keyboard(
     }
     if windowing.gnome_shell_introspect.ok {
         window_backends.push("gnome_introspect".to_string());
+    }
+    if listed_by_atspi(&windowing.backends) {
+        window_backends.push("gnome_atspi".to_string());
     }
     if windowing.cosmic_helper.ok {
         window_backends.push("cosmic".to_string());
@@ -986,6 +989,12 @@ fn gdbus_introspect_contains(destination: &str, object_path: &str, needle: &str)
     }
 }
 
+fn listed_by_atspi(backends: &BTreeMap<String, Check>) -> bool {
+    backends
+        .get(GNOME_ATSPI_BACKEND)
+        .is_some_and(|check| check.ok)
+}
+
 fn windowing_report(platform: &PlatformReport) -> WindowingReport {
     let probes = registry::probe_backends();
     let backend_check = |id: &str| {
@@ -1022,7 +1031,9 @@ fn windowing_report(platform: &PlatformReport) -> WindowingReport {
     let can_focus_apps = probes.iter().any(|probe| probe.can_focus_apps);
     let can_focus_windows = probes.iter().any(|probe| probe.can_focus_windows);
     let note = if can_list_windows {
-        if !can_focus_windows {
+        if !can_focus_windows && listed_by_atspi(&backends) {
+            "Without the GNOME Shell extension, list_windows and focused_window read AT-SPI, without window positions, sizes or workspaces. Keyboard switching is off by default (CODEX_COMPUTER_USE_GNOME_ALT_TAB=1 to opt in). Run setup_window_targeting to install the extension."
+        } else if !can_focus_windows {
             "A window listing backend is available for list_windows, but focused-window and targeted-input verification are unavailable (for example wmctrl is present but xprop is missing on X11)."
         } else if cosmic_helper.ok && is_cosmic_wayland_platform(platform) {
             "A COSMIC Wayland window backend is available for list_windows, focused_window, and targeted input verification."
@@ -1235,6 +1246,9 @@ fn readiness_report_with_portal_keyboard(
                 .collect::<Vec<_>>()
                 .join(" ")
         )
+    } else if !can_focus_windows && listed_by_atspi(&windowing.backends) {
+        "Run setup_window_targeting to install the GNOME Shell extension before activating windows or sending input to one. AT-SPI lists them by default. CODEX_COMPUTER_USE_GNOME_ALT_TAB=1 allows foreground keyboard switching."
+            .to_string()
     } else if !can_focus_windows {
         "Enable an exact-focus window backend before using window_id, title, or terminal-targeted input.".to_string()
     } else if !can_send_development_input {
@@ -3087,6 +3101,26 @@ pub(crate) mod tests {
         assert!(readiness.can_focus_apps);
         assert!(readiness.can_focus_windows);
         assert!(readiness.blockers.is_empty());
+    }
+
+    #[test]
+    fn next_step_is_the_extension_when_only_atspi_lists_windows() {
+        let next_step = |windowing: &WindowingReport| {
+            readiness_report(
+                &platform_report(),
+                &portal_report(Check::fail("missing")),
+                &accessibility_report(Check::ok("bus"), Check::ok("true")),
+                windowing,
+                &input_report(true),
+            )
+            .recommended_next_step
+        };
+        let mut windowing = windowing_report(true, false);
+        assert!(!next_step(&windowing).contains("setup_window_targeting"));
+        windowing
+            .backends
+            .insert(GNOME_ATSPI_BACKEND.to_string(), Check::ok("2 windows"));
+        assert!(next_step(&windowing).contains("setup_window_targeting"));
     }
 
     #[test]

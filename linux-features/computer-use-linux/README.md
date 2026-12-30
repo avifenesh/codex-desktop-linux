@@ -21,7 +21,9 @@ desktops, dependencies, permissions, and troubleshooting.
 
 ## Supported operations
 
-The embedded backend tracks standalone computer-use-linux v0.7.76. Input
+GNOME Wayland lists accessible windows without the Shell extension. Set `CODEX_COMPUTER_USE_GNOME_ALT_TAB=1` to allow foreground keyboard switching through the portal. This raises windows and holds Alt briefly. Leave the keyboard idle during switching. Input requires a fresh AT-SPI focus transition and another reachable window. Use the extension for compositor verification.
+
+The embedded backend tracks standalone computer-use-linux v0.7.80. Input
 with a window target is refused when another window took the focus. GNOME
 scaled pointer sessions use portal EIS regions when available and retain the
 legacy route when negotiation fails. Selkies containers can set `PIXELFLUX_CU`

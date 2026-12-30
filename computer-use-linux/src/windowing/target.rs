@@ -8,7 +8,7 @@ use tokio::time::{sleep_until, timeout, timeout_at, Duration, Instant};
 /// How long focus may take to land, for example across a workspace switch.
 const FOCUS_VERIFY_TRANSITION_TIMEOUT: Duration = Duration::from_secs(1);
 /// Upper bound for one focused-window query. Some backends run several
-/// bounded commands per query (Hyprland runs two `hyprctl` calls of up to
+/// bounded commands per query (Hyprland waits twice for `hyprctl`, up to
 /// 2 s each), so a query can outlast the transition allowance.
 const FOCUS_VERIFY_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const FOCUS_VERIFY_DELAY: Duration = Duration::from_millis(50);
@@ -85,6 +85,15 @@ pub async fn focus_window_target(target: &WindowTarget) -> Result<WindowFocusRes
 /// whatever took the focus. An open popup or menu is not a focused window of
 /// its own, so its window still passes.
 pub(crate) async fn check_focus_kept(focus: &WindowFocusResult) -> Result<()> {
+    if focus.backend == registry::GNOME_ATSPI_BACKEND {
+        timeout(
+            FOCUS_VERIFY_QUERY_TIMEOUT,
+            super::backends::gnome_switch::verify(&focus.requested_window),
+        )
+        .await
+        .context("GNOME focus check timed out")??;
+        return Ok(());
+    }
     let verified = focus.focused_window.as_ref().map(|window| window.window_id);
     // Listing X11 windows takes several commands, the active one takes one.
     if focus.backend == registry::X11_BACKEND
@@ -148,6 +157,14 @@ pub(crate) fn ensure_backend_can_focus_target(
     target: &WindowTarget,
     window: &WindowInfo,
 ) -> Result<()> {
+    // Not even a window that says it has the focus: AT-SPI misses the focus
+    // of apps without accessibility support and of GNOME Shell itself.
+    if window.backend == registry::GNOME_ATSPI_BACKEND {
+        bail!(
+            "AT-SPI lists window_id {} but cannot activate it or confirm that it receives the input. Run setup_window_targeting to install the GNOME Shell extension.",
+            window.window_id
+        );
+    }
     if target.requires_exact_focus() && !registry::backend_can_exact_focus(&window.backend) {
         bail!(
             "Exact window targeting requires an exact-focus window backend; {} can list the matched window but cannot activate a specific window safely.",

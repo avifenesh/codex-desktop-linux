@@ -5,6 +5,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Sync Computer Use 0.7.80. GNOME lists windows without the Shell extension and supports opt-in keyboard switching. Hyprland background captures wait for a fresh frame. Targeted drag checks focus before input.
 - Sync Computer Use 0.7.76. `get_app_state` takes `visible_only` to read only
   the controls and headings of a web page that are on screen and its text
   fields, and `wake_page` to ask a Chromium or Electron window for its page.

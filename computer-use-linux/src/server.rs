@@ -2,8 +2,9 @@ use crate::atspi_tree::{
     accessibility_chrome_context, focused_element_summary_in_app, list_accessible_apps,
     object_ref_application_pid, object_ref_owner_pid, object_ref_scrolled_view_extents,
     object_ref_window_extents, perform_action as invoke_accessibility_action, perform_named_action,
-    probe_focused_element, set_element_value, snapshot_accessibility_tree, AccessibilityAction,
-    AccessibilityNode, AccessibleAppSummary, Bounds, EditableTextSetOutcome, FocusProbe,
+    probe_focused_element, set_element_value, snapshot_accessibility_tree,
+    verify_object_ref_window, AccessibilityAction, AccessibilityNode, AccessibleAppSummary,
+    AppLookup, Bounds, EditableTextSetOutcome, ElementWindowMatch, FocusProbe,
     FocusedElementSummary, FocusedTextInsert, TreeLimits, ValueSetInvocation,
 };
 use crate::diagnostics::{
@@ -28,13 +29,14 @@ use crate::tree_encoding::{is_placeholder_text, NodeDetail, TreeNodes};
 use crate::windowing::backends::kwin::{
     KwinElementClickPoint, KwinElementClickTarget, KwinElementFrame,
 };
+use crate::windowing::backends::{gnome_atspi, gnome_switch};
 use crate::windowing::registry;
 use crate::windowing::target::check_focus_kept;
 use crate::windows::{
     focus_window_target, focused_window, focused_window_with_backend, list_windows,
     resolve_window_target, window_permission_hint, WindowFocusResult, WindowInfo, WindowTarget,
-    GNOME_SHELL_EXTENSION_BACKEND, GNOME_SHELL_INTROSPECT_BACKEND, KWIN_BACKEND,
-    UNAVAILABLE_BACKEND,
+    GNOME_ATSPI_BACKEND, GNOME_SHELL_EXTENSION_BACKEND, GNOME_SHELL_INTROSPECT_BACKEND,
+    KWIN_BACKEND, UNAVAILABLE_BACKEND,
 };
 use crate::ydotool;
 use anyhow::{Context, Result};
@@ -132,6 +134,10 @@ struct CachedAccessibilitySnapshot {
 struct ElementOwnerTarget {
     pid: Option<u32>,
     window: Option<(u64, String)>,
+    window_title: Option<String>,
+    /// True when the window listing shows another window with the same pid, or
+    /// when the target window has no pid so pid equality cannot separate windows.
+    shared_process_windows: bool,
     /// The target names exactly this window: a `window_id`, or an app_id,
     /// wm_class or title that matches one window. An `app_id` shared by
     /// several windows resolves to the first, which the caller did not name.
@@ -149,9 +155,12 @@ impl ElementOwnerTarget {
     /// A resolved window target. The window's own pid wins over `pid`, the
     /// one the caller passed.
     fn window(window: &WindowInfo, pid: Option<u32>, exact_window: bool) -> Self {
+        let resolved_pid = window.pid.or(pid);
         Self {
-            pid: window.pid.or(pid),
+            pid: resolved_pid,
             window: Some((window.window_id, window.backend.clone())),
+            window_title: window.title.clone(),
+            shared_process_windows: resolved_pid.is_none(),
             exact_window,
         }
     }
@@ -1001,7 +1010,9 @@ impl ComputerUseLinux {
         let received = Some(serde_json::json!(params.clone()));
         let target = params.into_target();
         self.indicator.action("activate_window").await;
-        match focus_window_target(&target).await {
+        let guard =
+            InputOperationGuard::new(Arc::clone(&self.input_operation_lock).lock_owned().await);
+        match Box::pin(self.focus_keyboard_window(&target, &guard)).await {
             Ok(focus) => {
                 let ok = focus_satisfies_target(&focus, &target);
                 Json(ActivateWindowOutput {
@@ -1091,6 +1102,8 @@ impl ComputerUseLinux {
         let app_filter = self
             .resolve_accessibility_app_filter(&params, window_context.as_ref(), window_enumerated)
             .await;
+        let (app_filter, pidless_window_filter) =
+            split_window_filter(app_filter, &params, window_context.as_ref());
         let mut screenshot_captured = None;
         let mut capture_note = None;
         // A path that cannot be written is reported without a capture.
@@ -1111,7 +1124,7 @@ impl ComputerUseLinux {
             let result: Result<ScreenshotCapture> = async {
                 let _pipeline = crate::screenshot::screenshot_pipeline_permit().await?;
                 if let Some(window) = window_context.as_ref() {
-                    if let Some(capture) = self.hyprland_background_capture(window).await {
+                    if let Some(capture) = self.hyprland_background_capture(window, None).await {
                         screenshot_captured = Some(capture.is_ok());
                         let (raw, note) = capture?;
                         capture_note = note;
@@ -1124,6 +1137,7 @@ impl ComputerUseLinux {
                     // not grab the desktop (and raise a portal prompt) only to
                     // discard it.
                     ensure_readonly_screenshot_target_is_visible(window)?;
+                    ensure_window_can_be_cropped(window)?;
                 }
                 let raw = {
                     let _hold = self.indicator.hold_for_capture().await?;
@@ -1178,6 +1192,7 @@ impl ComputerUseLinux {
         let mut accessibility_tree_truncated = false;
         let mut shell_only_note = None;
         let mut unmatched_pid_note = None;
+        let mut app_name_note = None;
         let mut window_scope = None;
         let mut interactive_note = None;
         let detail = params
@@ -1202,15 +1217,15 @@ impl ComputerUseLinux {
                 // A listed window is alive even when its pid owns no AT-SPI
                 // root (a Flatpak app behind xdg-dbus-proxy); its title finds it.
                 let window_pid = window_context.as_ref().and_then(|window| window.pid);
-                let pid_fallback_name = accessibility_filter_candidates(window_context.as_ref())
-                    .into_iter()
-                    .next()
-                    .filter(|_| window_pid.is_some() && window_pid == target_pid);
+                let window_lookup = window_lookup(window_context.as_ref()).filter(|_| {
+                    pidless_window_filter.is_some()
+                        || (window_pid.is_some() && window_pid == target_pid)
+                });
                 match snapshot_accessibility_tree(
                     app_filter.as_deref(),
                     target_pid,
                     window_title.as_deref(),
-                    pid_fallback_name.as_deref(),
+                    window_lookup.as_ref(),
                     TreeLimits {
                         max_nodes,
                         max_depth,
@@ -1225,6 +1240,10 @@ impl ComputerUseLinux {
                             target_pid,
                             snapshot.root_pid,
                             snapshot.app_filter_matched,
+                        );
+                        app_name_note = app_name_match_note(
+                            params.app_name_or_bundle_identifier.as_deref(),
+                            &snapshot,
                         );
                         tree_scoped = snapshot.scoped;
                         tree_root_pid = snapshot.root_pid;
@@ -1394,8 +1413,12 @@ impl ComputerUseLinux {
         }
         if let Some(window) = window_scope {
             message.push_str(&format!(
-                " The app exposes several windows; the tree covers only the window named {window:?}."
+                " The app exposes several windows; the tree covers the window named {window:?} with the app's dialogs and popups, and leaves out its other windows."
             ));
+        }
+        if let Some(note) = app_name_note {
+            message.push(' ');
+            message.push_str(&note);
         }
         if let Some(note) = interactive_note {
             message.push(' ');
@@ -1492,7 +1515,7 @@ impl ComputerUseLinux {
         }
         let windows = list_windows().await.ok()?;
         let window = resolve_window_target(&windows, target).ok()?.clone();
-        let (raw, note) = match self.hyprland_background_capture(&window).await? {
+        let (raw, note) = match self.hyprland_background_capture(&window, None).await? {
             Ok(capture) => capture,
             Err(error) => return Some(Err(error.context("targeted screenshot failed"))),
         };
@@ -1716,6 +1739,9 @@ impl ComputerUseLinux {
         let crop_window = (!params.full_screen.unwrap_or(false))
             .then_some(target_window.as_ref())
             .flatten();
+        if let Some(window) = crop_window {
+            ensure_window_can_be_cropped(window).context("targeted screenshot failed")?;
+        }
         let niri_direct_window = crop_window.filter(|window| niri_window_capture_applies(window));
         let niri_direct_capture = niri_direct_window.is_some();
         let window_label = target_window
@@ -2787,7 +2813,7 @@ impl ComputerUseLinux {
         &self,
         Parameters(params): Parameters<ActionParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let capture = params.capture.clone();
+        let capture = action_capture(&params.capture, params.target.window_id).await;
         let requested_action = requested_or_primary_action(params.action.as_deref());
         let screenshot_target = params.target.window_target();
         let (Json(output), target) = self
@@ -2824,7 +2850,7 @@ impl ComputerUseLinux {
         &self,
         Parameters(params): Parameters<SetValueParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let capture = params.capture.clone();
+        let capture = action_capture(&params.capture, params.target.window_id).await;
         let screenshot_target = params.target.window_target();
         let (output, verified, target) = self.dispatch_set_value(params).await;
         self.finish_set_value_output(
@@ -3596,7 +3622,7 @@ impl ComputerUseLinux {
     #[tool(
         name = "drag",
         output_schema = rmcp::handler::server::tool::schema_for_output::<ActionToolOutput>(),
-        description = "Drag with the left button from one point to another in screenshot capture pixels. Takes no relative coordinates; a window target matters only with delivery=\"background\", which on GNOME and KDE Plasma Wayland drags with a virtual pen inside that window and leaves the user's pointer where it is (elsewhere the first such call returns a one-time notice, then later calls drag through the user's pointer). Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
+        description = "Drag with the left button from one point to another in screenshot capture pixels. Takes no relative coordinates. A window target is raised and focused first (on GNOME Wayland, raising needs the Shell extension); nothing is sent when focus cannot be verified. delivery=\"background\" on GNOME and KDE Plasma Wayland drags with a virtual pen inside the target window and leaves the user's pointer where it is (elsewhere the first such call returns a one-time notice, then later calls drag through the user's pointer). Pass screenshot_after (true, \"screen\", or \"window\") or include_tree=true to return post-action observation in the same result.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -3612,12 +3638,12 @@ impl ComputerUseLinux {
         let target = params.window_target();
         let background = params.delivery == Some(KeyboardDelivery::Background);
         if !background {
-            let Json(output) = self.dispatch_drag(params).await;
+            let Json(output) = Box::pin(self.dispatch_drag(params)).await;
             return self
                 .finish_action_output(
                     output,
                     &capture,
-                    None,
+                    target.as_ref(),
                     TargetRaised::Yes,
                     PostActionScope::default(),
                 )
@@ -3655,18 +3681,18 @@ impl ComputerUseLinux {
                 match self.background_notice("drag", &reason, received) {
                     Some((output, notice)) => (output, Some(notice)),
                     None => {
-                        let Json(output) = self.dispatch_drag(params).await;
+                        let Json(output) = Box::pin(self.dispatch_drag(params)).await;
                         (output, Some(BackgroundReport::focused()))
                     }
                 }
             }
         };
-        // Neither the pen nor a focused drag raises the target.
+        let raised = background_target_raised(background, report.as_ref());
         self.finish_background_output(
             output,
             &capture,
             target.as_ref(),
-            TargetRaised::No,
+            raised,
             PostActionScope::default(),
             report,
         )
@@ -3676,6 +3702,21 @@ impl ComputerUseLinux {
     async fn dispatch_drag(&self, params: DragParams) -> Json<ActionOutput> {
         let received = Some(serde_json::json!(params));
         let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        // Raise the target window first, as click and scroll do, and send
+        // nothing when its focus can't be verified.
+        let mut window_target = params.window_target();
+        let mut input_focus = None;
+        if let Some(target) = window_target.as_ref() {
+            let focus = match Box::pin(self.focus_target_for_input(target)).await {
+                Ok(focus) => focus,
+                Err(message) => return Json(action_result("drag", Err(message), received)),
+            };
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if let Some(focus) = focus.as_ref() {
+                window_target = Some(portal_focus_target(target, &focus.requested_window));
+            }
+            input_focus = focus;
+        }
         let space = self.indicator_space();
         self.indicator
             .pointer("drag", (params.start_x, params.start_y), space)
@@ -3692,7 +3733,7 @@ impl ComputerUseLinux {
                     from: (params.start_x, params.start_y),
                     to: (params.end_x, params.end_y),
                 },
-                None,
+                input_focus.as_ref(),
                 received.clone(),
                 Arc::clone(&input_guard),
             )
@@ -3706,6 +3747,9 @@ impl ComputerUseLinux {
         let end = (params.end_x, params.end_y);
 
         if self.should_prefer_xdotool_pointer() {
+            if let Err(message) = recheck_focus(input_focus.as_ref()).await {
+                return Json(action_result("drag", Err(message), received));
+            }
             let (input_guard, result) = run_cancellation_safe_input(input_guard, async move {
                 run_xdotool_drag(Path::new("xdotool"), start, end).await
             })
@@ -3736,6 +3780,9 @@ impl ComputerUseLinux {
             }
         };
         if abs_pointer_ready {
+            if let Err(message) = recheck_focus(input_focus.as_ref()).await {
+                return Json(action_result("drag", Err(message), received));
+            }
             let pointer = Arc::clone(&self.abs_pointer);
             let (input_guard, result) = run_cancellation_safe_input(input_guard, async move {
                 run_abs_pointer(pointer, move |pointer| {
@@ -3790,6 +3837,9 @@ impl ComputerUseLinux {
                     portal_notes,
                 ));
             };
+            if let Err(message) = recheck_focus(input_focus.as_ref()).await {
+                return Json(action_result("drag", Err(message), received));
+            }
             match portal_drag(
                 &session,
                 start_x,
@@ -3824,6 +3874,15 @@ impl ComputerUseLinux {
             let _ = self.capture_space_rect().await;
             match self.ensure_portal_pointer_session().await {
                 Ok(Some(session)) => {
+                    // The portal dialog can take the focus.
+                    if let Some(target) = window_target.as_ref() {
+                        input_focus = match Box::pin(self.focus_target_for_input(target)).await {
+                            Ok(focus) => focus,
+                            Err(message) => {
+                                return Json(action_result("drag", Err(message), received));
+                            }
+                        };
+                    }
                     let portal_notes = self
                         .drag_off_screen_notes(start, end, PointerRoute::Portal)
                         .await;
@@ -3848,6 +3907,9 @@ impl ComputerUseLinux {
                             portal_notes,
                         ));
                     };
+                    if let Err(message) = recheck_focus(input_focus.as_ref()).await {
+                        return Json(action_result("drag", Err(message), received));
+                    }
                     match portal_drag(
                         &session,
                         start_x,
@@ -3887,6 +3949,9 @@ impl ComputerUseLinux {
         if self.is_wayland_session() {
             return Json(unsafe_pointer_fallback("drag", received));
         }
+        if let Err(message) = recheck_focus(input_focus.as_ref()).await {
+            return Json(action_result("drag", Err(message), received));
+        }
         let (input_guard, result) = run_cancellation_safe_input(input_guard, async move {
             run_ydotool_drag(start.0, start.1, end.0, end.1).await
         })
@@ -3918,7 +3983,7 @@ impl ComputerUseLinux {
         &self,
         Parameters(params): Parameters<PressKeyParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let capture = params.capture.clone();
+        let capture = action_capture(&params.capture, params.window_id).await;
         let target = params.window_target();
         let (output, raised, report, shown) = match params.background.background() {
             Ok(false) => {
@@ -4073,6 +4138,17 @@ impl ComputerUseLinux {
                 received.clone(),
             )
             .await
+        {
+            return Json(output);
+        }
+        if let Some(output) = Box::pin(self.gnome_keyboard(
+            &params.window_target(),
+            "press_key",
+            &params.key,
+            input_guard.clone(),
+            received.clone(),
+        ))
+        .await
         {
             return Json(output);
         }
@@ -4327,7 +4403,7 @@ impl ComputerUseLinux {
         &self,
         Parameters(params): Parameters<TypeTextParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let capture = params.capture.clone();
+        let capture = action_capture(&params.capture, params.window_id).await;
         let target = params.window_target();
         let (output, raised, report, shown) = match params.background.background() {
             Ok(false) => {
@@ -4532,6 +4608,17 @@ impl ComputerUseLinux {
                 received.clone(),
             )
             .await
+        {
+            return Json(output);
+        }
+        if let Some(output) = Box::pin(self.gnome_keyboard(
+            &window_target,
+            "type_text",
+            &params.text,
+            input_guard.clone(),
+            received.clone(),
+        ))
+        .await
         {
             return Json(output);
         }
@@ -4868,7 +4955,11 @@ impl ComputerUseLinux {
                 output.message =
                     "Action sent through wtype (Wayland virtual-keyboard protocol).".to_string();
                 if hyprland_argument_mode && mode == WtypeTextMode::Stdin {
-                    output.message.push_str(" AT-SPI could not classify the field; text was sent through stdin, limited to 100 Unicode characters per call.");
+                    if params.text.chars().any(char::is_control) {
+                        output.message.push_str(" Text contains control characters; text was sent through stdin, limited to 100 Unicode characters per call.");
+                    } else {
+                        output.message.push_str(" AT-SPI could not classify the field; text was sent through stdin, limited to 100 Unicode characters per call.");
+                    }
                 }
             }
             if output.ok && focus.is_some() {
@@ -5495,6 +5586,15 @@ fn optional_screenshot_after_schema(_gen: &mut schemars::SchemaGenerator) -> sch
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 struct PostActionCaptureParams {
+    /// Not a parameter: the stableId of the unfocused window a Hyprland
+    /// background action names by window_id, read before it acts, or why the
+    /// window is unknown.
+    #[serde(skip)]
+    background_stable_id: Option<Result<String, String>>,
+    /// Not a parameter either: the stableId when that window had the focus
+    /// already. It gets the desktop crop, so it is compared after the picture.
+    #[serde(skip)]
+    focused_stable_id: Option<String>,
     /// After the action, `true` or `"screen"` captures the desktop, `"window"` the
     /// target or focused window, and `false` disables capture.
     /// The niri window fallback shows a desktop notification and replaces the
@@ -5637,6 +5737,44 @@ impl PostActionCaptureParams {
             quality: self.quality,
         }
     }
+}
+
+/// The capture parameters of an action, with the window it is about to work on
+/// noted for the screenshot after it. In Hyprland background mode that window
+/// can stay unfocused, and only its `window_id` names it for sure: the action
+/// can change a title, and an app_id or pid can have several windows.
+async fn action_capture(
+    params: &PostActionCaptureParams,
+    window_id: Option<u64>,
+) -> PostActionCaptureParams {
+    let mut capture = params.clone();
+    if window_id.is_some()
+        && capture.screenshot_scope() == Some(ScreenshotAfterScope::Window)
+        && crate::hyprland_input::background_enabled()
+    {
+        let windows = list_windows().await.unwrap_or_default();
+        match windows
+            .iter()
+            .find(|window| Some(window.window_id) == window_id)
+        {
+            Some(window) if window.backend != registry::HYPRLAND_BACKEND => {}
+            Some(window) => {
+                let noted = crate::windowing::backends::hyprland::listed_stable_id(window.window_id);
+                if window.focused {
+                    capture.focused_stable_id = noted;
+                } else {
+                    capture.background_stable_id = noted.map(Ok);
+                }
+            }
+            // The action can still find it, but a picture taken after it could
+            // be of a new window at the same address.
+            None => capture.background_stable_id = Some(Err(
+                "the target window could not be looked up before the action; take a separate screenshot"
+                    .to_string(),
+            )),
+        }
+    }
+    capture
 }
 
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]
@@ -5952,7 +6090,9 @@ struct GetAppStateParams {
     /// Below a web page, read only the controls and headings that are on screen,
     /// and its text fields (default false). A field that is not on screen lacks
     /// the showing state. Much faster on a long page. Page text is left out:
-    /// take it from the screenshot, or read the tree without this.
+    /// take it from the screenshot, or read the tree without this. So are
+    /// buttons with the AT-SPI role push button menu, which the query cannot
+    /// ask for.
     #[serde(default)]
     visible_only: Option<bool>,
     /// Chrome, Chromium and Electron windows may show only an empty shell. Set
@@ -7052,10 +7192,10 @@ struct DragParams {
     end_x: i32,
     /// End y in raw screenshot capture pixels.
     end_y: i32,
-    /// Window id from a recent list_windows: the window a background drag
-    /// runs in. The first target field set decides, in this order:
-    /// window_id, pid, app_id, wm_class, window_title. A drag with
-    /// "focus" delivery ignores the target.
+    /// Window id from a recent list_windows: the window to raise and focus
+    /// before the drag, or the one a background drag runs in. The first
+    /// target field set decides, in this order: window_id, pid, app_id,
+    /// wm_class, window_title.
     #[serde(
         default,
         deserialize_with = "crate::windowing::types::deserialize_window_id"
@@ -7865,15 +8005,9 @@ impl ComputerUseLinux {
                 "Portal keyboard input requires verified target-window focus. No input was sent."
             );
         }
-        let window = focused_window().await?
-            .context("Portal keyboard input requires a focused window before consent; pass a window target. No input was sent.")?;
-        let target = portal_focus_target(target, &window);
-        if !target.has_target() {
-            anyhow::bail!(
-                "Portal keyboard input could not preserve the receiving app. No input was sent."
-            );
-        }
-        Ok(target)
+        let (backend, window) = focused_window_with_backend().await?;
+        let window = window.with_context(|| no_focused_window_message(&backend))?;
+        untargeted_portal_target(&window)
     }
 
     /// The focus portal keyboard input goes to. A session opened by this call
@@ -7938,7 +8072,8 @@ impl ComputerUseLinux {
                     Ok(window) => (Some(window.clone()), None),
                     Err(error) => (None, Some(format!("{error:#}"))),
                 };
-                (window, error, None, true, listing.failed_backends)
+                let enumerated = listing_rules_out_app_id(&listing.windows, &target);
+                (window, error, None, enumerated, listing.failed_backends)
             }
             Err(error) => {
                 let error = format!("{error:#}");
@@ -8005,9 +8140,6 @@ impl ComputerUseLinux {
                 anyhow::anyhow!("no focused window is available for screenshot_after=\"window\"")
             })?
         };
-        if window.hidden {
-            anyhow::bail!("the target window is hidden or minimized");
-        }
         Ok(window)
     }
 
@@ -8113,6 +8245,11 @@ impl ComputerUseLinux {
                         return Err(error);
                     }
                 }
+                let noted = capture
+                    .background_stable_id
+                    .clone()
+                    .transpose()
+                    .map_err(anyhow::Error::msg)?;
                 let _pipeline = crate::screenshot::screenshot_pipeline_permit().await?;
                 let crop_window = match scope {
                     ScreenshotAfterScope::Screen => None,
@@ -8121,18 +8258,23 @@ impl ComputerUseLinux {
                             .resolve_post_action_window(target, fallback_window)
                             .await
                             .context("targeted post-action screenshot failed")?;
-                        ensure_post_action_crop_shows_target(raised, target, &window)?;
+                        // A hidden group tab can only be captured directly by stable ID.
+                        if window.hidden
+                            && (noted.is_none() || window.backend != registry::HYPRLAND_BACKEND)
+                        {
+                            anyhow::bail!("the target window is hidden or minimized");
+                        }
+                        if noted.is_none() {
+                            ensure_post_action_crop_shows_target(raised, target, &window)?;
+                        }
+                        ensure_window_can_be_cropped(&window)
+                            .context("targeted post-action screenshot failed")?;
                         resolved_window = Some(window.clone());
                         Some(window)
                     }
                 };
                 let window_label = crop_window.as_ref().and_then(|window| window.title.clone());
-                let niri_direct_window = crop_window
-                    .as_ref()
-                    .filter(|window| niri_window_capture_applies(window));
-                let niri_direct_capture = niri_direct_window.is_some();
-                let mut clipboard_note = None;
-                let raw_capture = {
+                let (raw_capture, direct_capture, direct_note) = {
                     let hold_started = std::time::Instant::now();
                     let _hold = self.indicator.hold_for_capture().await?;
                     if !cfg!(test) {
@@ -8142,25 +8284,50 @@ impl ComputerUseLinux {
                             sleep(remaining).await;
                         }
                     }
-                    if let Some(window) = niri_direct_window {
-                        let (raw_capture, note) = capture_niri_window(window)
-                            .await
-                            .context("post-action screenshot failed")?;
-                        clipboard_note = note;
-                        raw_capture
-                    } else {
-                        capture_screenshot_raw()
-                            .await
-                            .context("post-action screenshot failed")?
+                    let direct = match crop_window.as_ref() {
+                        Some(window) if niri_window_capture_applies(window) => {
+                            Some(capture_niri_window(window).await)
+                        }
+                        Some(window) if noted.is_some() => {
+                            self.hyprland_background_capture(window, noted.as_deref())
+                                .await
+                        }
+                        _ => None,
+                    };
+                    match direct {
+                        Some(capture) => {
+                            let (raw, note) = capture.context("post-action screenshot failed")?;
+                            (raw, true, note)
+                        }
+                        None if noted.is_some() => {
+                            anyhow::bail!("Hyprland direct capture unavailable")
+                        }
+                        None => {
+                            let raw = capture_screenshot_raw()
+                                .await
+                                .context("post-action screenshot failed")?;
+                            if let (Some(window), Some(noted)) =
+                                (crop_window.as_ref(), capture.focused_stable_id.as_deref())
+                            {
+                                crate::windowing::backends::hyprland::ensure_still_open(
+                                    window.window_id,
+                                    noted,
+                                )
+                                .await
+                                .context("post-action screenshot failed")?;
+                            }
+                            (raw, false, None)
+                        }
                     }
                 };
-                if !niri_direct_capture {
+                if !direct_capture {
                     self.cache_desktop_size(raw_capture.width, raw_capture.height);
                     self.note_capture_space(&raw_capture).await;
                 }
-                // A niri capture is never off screen; its note is about the clipboard.
-                let capture_note = if niri_direct_capture {
-                    clipboard_note
+                // A direct capture holds the whole window, so it is never off
+                // screen; its note is about the clipboard or the repeated capture.
+                let capture_note = if direct_capture {
+                    direct_note
                 } else {
                     match crop_window
                         .as_ref()
@@ -8170,7 +8337,7 @@ impl ComputerUseLinux {
                         None => None,
                     }
                 };
-                let (raw_for_payload, cropped) = if niri_direct_capture {
+                let (raw_for_payload, cropped) = if direct_capture {
                     (raw_capture, true)
                 } else {
                     match crop_window.as_ref() {
@@ -8308,19 +8475,12 @@ impl ComputerUseLinux {
             // Flatpak app registers through xdg-dbus-proxy) its title finds
             // the root instead. A bound element owner gets no such fallback.
             let window_pid = resolved_window.as_ref().and_then(|window| window.pid);
-            let candidates = accessibility_filter_candidates(resolved_window.as_ref());
-            let fallback_name = candidates
-                .first()
-                .filter(|_| !bound && window_pid.is_some() && window_pid == target_pid)
-                .cloned();
-            let app_filter = if target_pid.is_none() {
-                candidates.into_iter().next()
-            } else {
-                None
-            };
+            // A window without a pid is found the same way.
+            let window_lookup = window_lookup(resolved_window.as_ref())
+                .filter(|_| target_pid.is_none() || (!bound && window_pid == target_pid));
             let accessibility_target_requested = target.is_some_and(WindowTarget::has_target)
                 || target_pid.is_some()
-                || app_filter.is_some();
+                || window_lookup.is_some();
             let (max_nodes, max_depth) = crate::atspi_tree::snapshot_limits(None, None);
             let window_title = post_action_window_title(
                 target,
@@ -8338,10 +8498,10 @@ impl ComputerUseLinux {
                         .is_some_and(|target| target.window_id.is_some() || target.title.is_some())
             });
             match snapshot_accessibility_tree(
-                app_filter.as_deref(),
+                None,
                 target_pid,
                 window_title.as_deref(),
-                fallback_name.as_deref(),
+                window_lookup.as_ref(),
                 TreeLimits {
                     max_nodes,
                     max_depth,
@@ -8910,13 +9070,15 @@ impl ComputerUseLinux {
             // A failed lookup against a successfully enumerated desktop is
             // authoritative. Only an unavailable backend permits an AT-SPI-only
             // fallback. Higher-priority window selectors must not contradict
-            // the explicit app identity either.
+            // the explicit app identity either, unless AT-SPI listed the
+            // window: its app name says nothing about the desktop file.
             let rejected = window_enumerated && window_context.is_none();
             let contradictory = window_context.is_some_and(|window| {
-                !window
-                    .app_id
-                    .as_deref()
-                    .is_some_and(|actual| crate::windows::app_id_matches(actual, app_id))
+                window.backend != GNOME_ATSPI_BACKEND
+                    && !window
+                        .app_id
+                        .as_deref()
+                        .is_some_and(|actual| crate::windows::app_id_matches(actual, app_id))
             });
             if rejected || contradictory {
                 return Some(UNMATCHABLE_ACCESSIBILITY_APP_FILTER.to_string());
@@ -8974,43 +9136,55 @@ impl ComputerUseLinux {
     /// unfocused Hyprland window, capture just that window with `grim -T`
     /// instead of raising it or grabbing the desktop through the portal.
     /// Returns `None` to fall through to the regular capture path. The note
-    /// explains the repeated capture used for windows on hidden workspaces.
+    /// explains the repeated capture used for windows Hyprland does not draw.
+    /// With a `noted` stableId, the window it named had no focus before the
+    /// action, and is captured alone even if it has the focus now.
     async fn hyprland_background_capture(
         &self,
         window: &WindowInfo,
+        noted: Option<&str>,
     ) -> Option<Result<(RawScreenshotCapture, Option<String>)>> {
         if !crate::hyprland_input::background_enabled()
             || window.backend != registry::HYPRLAND_BACKEND
-            || window.focused
+            || (window.focused && noted.is_none())
         {
             return None;
         }
         let result = async {
                 let capture =
-                    crate::windowing::backends::hyprland::capture_window(window).await?;
-                let note = capture.hidden_workspace.as_ref().map(|hidden| {
-                    let state = if hidden.settled {
+                    crate::windowing::backends::hyprland::capture_window(window, noted).await?;
+                let note = capture.undrawn.as_ref().map(|undrawn| {
+                    let place = match &undrawn.hidden_workspace {
+                        Some(workspace) => format!("is on hidden workspace {workspace}"),
+                        None => "may not be drawn on screen, for example under a fullscreen window or in an inactive group tab".to_string(),
+                    };
+                    let state = if undrawn.settled {
                         "the last two frames matched, so the image is current"
                     } else {
                         "frames were still changing (animation, caret or loading), so details may lag"
                     };
                     format!(
-                        "Window_id {} is on hidden workspace {}, which Hyprland does not repaint; it was captured {} times so the window drew current frames, and {state}. The accessibility tree stays authoritative.",
-                        window.window_id, hidden.workspace, hidden.captures
+                        "Window_id {} {place}. Hyprland does not repaint a window it isn't drawing; this one was captured {} times so the window drew current frames, and {state}. The accessibility tree stays authoritative.",
+                        window.window_id, undrawn.captures
                     )
                 });
-                let source = match &capture.hidden_workspace {
-                    Some(hidden) if hidden.settled => {
-                        "hyprland-grim-toplevel (hidden workspace, settled)"
-                    }
-                    Some(_) => "hyprland-grim-toplevel (hidden workspace, still changing)",
-                    None => "hyprland-grim-toplevel",
+                let source = match &capture.undrawn {
+                    Some(undrawn) => format!(
+                        "hyprland-grim-toplevel ({}, {})",
+                        if undrawn.hidden_workspace.is_some() {
+                            "hidden workspace"
+                        } else {
+                            "may not be drawn"
+                        },
+                        if undrawn.settled { "settled" } else { "still changing" },
+                    ),
+                    None => "hyprland-grim-toplevel".to_string(),
                 };
                 Ok((
                     RawScreenshotCapture {
                         mime_type: "image/png".to_string(),
                         bytes: capture.png,
-                        source: source.to_string(),
+                        source,
                         width: capture.width,
                         height: capture.height,
                     },
@@ -9099,6 +9273,95 @@ impl ComputerUseLinux {
             ),
             Err(error) => action_result(action, Err(format!("{error:#}")), received),
         })
+    }
+
+    async fn focus_keyboard_window(
+        &self,
+        target: &WindowTarget,
+        guard: &InputOperationGuard,
+    ) -> Result<WindowFocusResult> {
+        if target.has_target() && self.is_gnome_wayland_session() && gnome_switch::enabled() {
+            let windows = list_windows().await?;
+            let window = resolve_window_target(&windows, target)?;
+            if window.backend == GNOME_ATSPI_BACKEND {
+                let session = self
+                    .ensure_portal_keyboard_session()
+                    .await?
+                    .context("GNOME switching requires a keyboard portal")?;
+                return gnome_switch::activate(window.clone(), &session, guard.clone(), false)
+                    .await;
+            }
+        }
+        focus_window_target(target).await
+    }
+
+    // Pin one portal session across activation and delivery. No command,
+    // clipboard or remote backend may inherit this local focus observation.
+    async fn gnome_keyboard(
+        &self,
+        target: &WindowTarget,
+        action: &str,
+        value: &str,
+        guard: InputOperationGuard,
+        received: Option<serde_json::Value>,
+    ) -> Option<ActionOutput> {
+        if !target.has_target() || !gnome_switch::enabled() || !self.is_gnome_wayland_session() {
+            return None;
+        }
+        let result: Result<Option<WindowFocusResult>> = async {
+            let windows = list_windows().await?;
+            let window = resolve_window_target(&windows, target)?;
+            if window.backend != GNOME_ATSPI_BACKEND {
+                return Ok(None);
+            }
+            let chord = if action == "press_key" {
+                Some(portal_key_chord(value).context("Unsupported portal key")?)
+            } else {
+                None
+            };
+            let text = fold_crlf(value);
+            let keys = if chord.is_none() {
+                let keys = keysyms_for_text(&text)?;
+                crate::keyboard_keymap::validate_gnome_text(&text, &keys).await?;
+                keys
+            } else {
+                Vec::new()
+            };
+            let session = self
+                .ensure_portal_keyboard_session()
+                .await?
+                .context("GNOME switching requires a keyboard portal")?;
+            let focus =
+                gnome_switch::activate(window.clone(), &session, guard.clone(), true).await?;
+            if let Some((mods, key)) = chord {
+                self.indicator.keys(value, true).await;
+                check_focus_kept(&focus).await?;
+                press_key_chord(&session, &mods, key, guard).await?;
+            } else {
+                self.indicator.text(action, value, true).await;
+                type_text_with_keysyms(
+                    &session,
+                    &keys,
+                    FOCUS_CHECK_CHARS,
+                    |sent| recheck_focus_while_typing(Some(&focus), sent, keys.len()),
+                    guard,
+                )
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            }
+            Ok(Some(focus))
+        }
+        .await;
+        match result {
+            Ok(None) => None,
+            Ok(Some(focus)) => Some(successful_action_with_focus(
+                action,
+                "Portal input dispatched after a GNOME AT-SPI focus transition. Check the result.",
+                received,
+                Some(focus),
+            )),
+            Err(e) => Some(action_result(action, Err(format!("{e:#}")), received)),
+        }
     }
 
     async fn focus_target_for_input(
@@ -9427,7 +9690,7 @@ impl ComputerUseLinux {
                 .as_ref()
                 .and_then(|window| window.pid)
                 .or(focus.requested_window.pid),
-            None => focused_window().await.ok().flatten()?.pid,
+            None => indicator_focus_pid(&focused_window().await.ok().flatten()?),
         }?;
         probe_focused_element(Some(pid)).await.ok()
     }
@@ -10619,8 +10882,9 @@ impl ComputerUseLinux {
 
     /// The target check perform_action and set_value run before resolving
     /// their element. An element_identifier names the object itself, not a
-    /// cached snapshot node, so it is checked only against a known target pid,
-    /// by the pid that owns it on the accessibility bus.
+    /// cached snapshot node; it is checked against any known target pid and,
+    /// when an exact window target is supplied, must be verifiably associated
+    /// with that window.
     async fn check_element_action_target(
         &self,
         target: &ElementActionTarget,
@@ -10633,17 +10897,132 @@ impl ComputerUseLinux {
             .element_action_owner(target.window_target().as_ref())
             .await?;
         if let Some(element_identifier) = trimmed_nonempty(element_identifier) {
-            let Some(target_pid) = owner.pid else {
-                return Ok(());
-            };
-            let owner_pid = object_ref_owner_pid(element_identifier)
-                .await
-                .ok()
-                .flatten();
-            return check_identifier_owner(owner_pid, Some(target_pid));
+            return self
+                .check_identifier_target(element_identifier, &owner)
+                .await;
         }
         self.check_cached_element_target(element_index, selector, purpose, &owner)
             .await
+    }
+
+    async fn check_identifier_target(
+        &self,
+        element_identifier: &str,
+        owner: &ElementOwnerTarget,
+    ) -> std::result::Result<(), String> {
+        let owner_pid = if owner.pid.is_some() {
+            let pid = object_ref_owner_pid(element_identifier)
+                .await
+                .ok()
+                .flatten();
+            check_identifier_owner(pid, owner.pid)?;
+            pid
+        } else {
+            None
+        };
+
+        let Some((target_window, target_backend)) = owner
+            .window
+            .as_ref()
+            .filter(|_| owner.exact_window || owner.pid.is_none())
+        else {
+            return Ok(());
+        };
+
+        if let Some(target_title) = trimmed_nonempty(owner.window_title.as_deref()) {
+            match verify_object_ref_window(element_identifier, target_title).await {
+                ElementWindowMatch::Matches => return Ok(()),
+                ElementWindowMatch::Mismatch {
+                    element_window,
+                    target_window: target_title,
+                } => {
+                    return Err(identifier_window_mismatch_message(
+                        element_window.as_deref(),
+                        *target_window,
+                        &target_title,
+                    ));
+                }
+                ElementWindowMatch::Unverified => {}
+            }
+        }
+
+        match self.cached_identifier_window_match(
+            element_identifier,
+            *target_window,
+            target_backend,
+        ) {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(snapshot_window)) => {
+                return Err(identifier_snapshot_window_mismatch_message(
+                    snapshot_window,
+                    *target_window,
+                ));
+            }
+            None => {}
+        }
+
+        if !owner.shared_process_windows && owner.pid.is_some() && owner_pid == owner.pid {
+            return Ok(());
+        }
+
+        Err(identifier_window_unverified_message(*target_window))
+    }
+
+    /// Check whether `element_identifier` appears inside the latest narrowed
+    /// snapshot under its scoped window frame or a popup/dialog kept beside it.
+    /// Returns `Some(Ok(()))` if it matches `target_window`,
+    /// `Some(Err(other_window_id))` if it belongs to another narrowed window's
+    /// scoped frame on the same backend, or `None` if unestablished.
+    fn cached_identifier_window_match(
+        &self,
+        element_identifier: &str,
+        target_window: u64,
+        target_backend: &str,
+    ) -> Option<std::result::Result<(), u64>> {
+        let snapshot = self.last_snapshot.lock().ok()?;
+        let scope = snapshot.window_scope.as_deref()?;
+        let (snapshot_window, snapshot_backend) =
+            snapshot.window_id.zip(snapshot.window_backend.as_deref())?;
+        if snapshot_backend != target_backend {
+            return None;
+        }
+        let node = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.object_ref == element_identifier)?;
+        if node.role == "application" {
+            return None;
+        }
+        let mut ancestor = node;
+        let mut outermost_window: Option<&AccessibilityNode> = None;
+        for _ in 0..snapshot.nodes.len() {
+            if crate::atspi_tree::is_window_role(&ancestor.role) {
+                outermost_window = Some(ancestor);
+            }
+            let Some(parent_index) = ancestor.parent_index else {
+                break;
+            };
+            let Some(parent) = snapshot
+                .nodes
+                .iter()
+                .find(|candidate| candidate.index == parent_index)
+            else {
+                break;
+            };
+            ancestor = parent;
+        }
+        if let Some(window_ancestor) = outermost_window {
+            if window_ancestor.name.as_deref() == Some(scope) {
+                return if snapshot_window == target_window {
+                    Some(Ok(()))
+                } else {
+                    Some(Err(snapshot_window))
+                };
+            }
+        }
+        // Any other non-application node in a narrowed snapshot comes from a
+        // popup, menu, dialog, or unnamed window kept beside the scoped frame.
+        (snapshot_window == target_window).then_some(Ok(()))
     }
 
     fn resolve_object_ref(
@@ -11070,8 +11449,10 @@ impl ComputerUseLinux {
         } else {
             true
         };
+        // A window title that contains the name is no proof of the app.
         if !snapshot.scoped
             || !snapshot.app_filter_matched
+            || snapshot.matched_by_window_title
             || !pid_scope_matches
             || !window_scope_matches
         {
@@ -11285,7 +11666,9 @@ fn gnome_element_mapping_required(
             .map_or(is_gnome_wayland, |backend| {
                 matches!(
                     backend,
-                    GNOME_SHELL_EXTENSION_BACKEND | GNOME_SHELL_INTROSPECT_BACKEND
+                    GNOME_SHELL_EXTENSION_BACKEND
+                        | GNOME_SHELL_INTROSPECT_BACKEND
+                        | GNOME_ATSPI_BACKEND
                 )
             })
 }
@@ -11835,6 +12218,46 @@ fn unmatched_accessibility_pid_note(
     ))
 }
 
+/// Note for a tree whose application does not have the name the caller asked
+/// for as such: it has it inside another word, or only a window title has it.
+fn app_name_match_note(
+    requested: Option<&str>,
+    snapshot: &crate::atspi_tree::AccessibilitySnapshot,
+) -> Option<String> {
+    let requested = trimmed_nonempty(requested)?;
+    if requested.starts_with(':') || snapshot.root_pid.is_some() {
+        return None;
+    }
+    let found: Vec<&str> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| node.parent_index.is_none())
+        .map(|node| node.name.as_deref().unwrap_or_default().trim())
+        .collect();
+    let needle = requested.to_ascii_lowercase();
+    if found.is_empty()
+        || (!snapshot.matched_by_window_title
+            && found
+                .iter()
+                .any(|name| crate::atspi_tree::has_whole_name(name, &needle)))
+    {
+        return None;
+    }
+    let found = found
+        .iter()
+        .map(|name| format!("{name:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let reason = if snapshot.matched_by_window_title {
+        "which has it in a window title. The app's other windows are left out, but its dialogs, popups and unnamed windows stay"
+    } else {
+        "which has it as a part of its name"
+    };
+    Some(format!(
+        "No AT-SPI application is named {requested:?}. The tree is of {found}, {reason}. If this is not the app you meant, run list_apps and pass its accessibility name."
+    ))
+}
+
 fn shell_only_accessibility_tree_note(
     nodes: &[AccessibilityNode],
     scoped: bool,
@@ -12282,6 +12705,43 @@ fn select_accessibility_app_id_filter(
     first.object_ref.clone()
 }
 
+/// Whether a listing without a match proves that the requested app has no
+/// window. AT-SPI lists app names instead of desktop files, so only a
+/// `window_id` missing from its list proves it.
+fn listing_rules_out_app_id(windows: &[WindowInfo], target: &WindowTarget) -> bool {
+    target.window_id.is_some() || window_backend(windows.iter()) != GNOME_ATSPI_BACKEND
+}
+
+/// What finds the app of a listed window that its pid does not: its title,
+/// else its class or app id.
+fn window_lookup(window: Option<&WindowInfo>) -> Option<AppLookup> {
+    if let Some(title) = window.and_then(|window| trimmed_nonempty(window.title.as_deref())) {
+        return Some(AppLookup::Title(title.to_string()));
+    }
+    accessibility_filter_candidates(window)
+        .into_iter()
+        .next()
+        .map(AppLookup::App)
+}
+
+/// Splits a filter that came from a window without a pid, its title or class,
+/// from an app name: `(app name, from the window)`. The window's own text goes
+/// through `window_lookup`, since another app can have the name that a window
+/// shows.
+fn split_window_filter(
+    app_filter: Option<String>,
+    params: &GetAppStateParams,
+    window: Option<&WindowInfo>,
+) -> (Option<String>, Option<String>) {
+    let explicit = trimmed_nonempty(params.app_name_or_bundle_identifier.as_deref()).is_some();
+    let from_window = accessibility_filter_candidates(window).into_iter().next();
+    if !explicit && app_filter.is_some() && app_filter == from_window {
+        (None, app_filter)
+    } else {
+        (app_filter, None)
+    }
+}
+
 fn accessibility_snapshot_target_pid(
     app_filter: Option<&str>,
     target_pid: Option<u32>,
@@ -12582,6 +13042,17 @@ impl BackgroundReport {
 
 /// The one-time notice when background delivery has no route.
 const BACKGROUND_NOTICE: &str = "Normal input would move the user's keyboard focus and pointer to the target. agent-workspace-linux (https://github.com/agent-sh/agent-workspace-linux) gives the agent its own session that never shares input with the user. To continue with normal input, repeat the call; this notice is not shown again in this session.";
+
+/// Why a window of the listing cannot receive background input at all. AT-SPI
+/// only lists windows, so none of them is an input target.
+fn background_window_refusal(window: &WindowInfo) -> Option<String> {
+    (window.backend == GNOME_ATSPI_BACKEND).then(|| {
+        format!(
+            "Nothing was sent: AT-SPI lists window_id {} but cannot confirm that it receives the input. Pass the tty of a terminal, or run setup_window_targeting to install the GNOME Shell extension.",
+            window.window_id
+        )
+    })
+}
 
 /// The window backend each seat route addresses windows through.
 fn seat_backend_matches(kind: crate::agent_seat::SeatKind, window: &WindowInfo) -> bool {
@@ -12986,6 +13457,9 @@ impl ComputerUseLinux {
             .map_err(|error| format!("Nothing was sent: {error:#}"))?;
         let window = resolve_window_target(&windows, target)
             .map_err(|error| format!("Nothing was sent: {error:#}"))?;
+        if let Some(refusal) = background_window_refusal(window) {
+            return Err(refusal.into());
+        }
         let seat = crate::agent_seat::availability();
         match window.terminal.as_ref() {
             Some(terminal) => {
@@ -13762,6 +14236,17 @@ impl ComputerUseLinux {
             crate::devtools::key_supported(chord).map_err(BackgroundRefusal::NoRoute)?;
         }
         let port = crate::devtools::configured_port().map_err(BackgroundRefusal::NoRoute)?;
+        self.background_browser_tab_on_port(port, selector, input, chord)
+            .await
+    }
+
+    async fn background_browser_tab_on_port(
+        &self,
+        port: u16,
+        selector: &str,
+        input: BackgroundInput<'_>,
+        chord: Option<&crate::background_input::Chord>,
+    ) -> BackgroundResult<String> {
         let tabs = crate::devtools::list_tabs(port)
             .await
             .map_err(|error| BackgroundRefusal::NoRoute(format!("{error:#}")))?;
@@ -13788,7 +14273,8 @@ impl ComputerUseLinux {
                 }
             }
             (BackgroundInput::Key(key), Some(chord)) => {
-                self.indicator.keys(key, false).await;
+                // The tab's field is unknown until DevTools reads it.
+                self.indicator.keys(key, true).await;
                 crate::devtools::press_key(port, &tab, chord)
                     .await
                     .map(|field| format!(
@@ -13837,7 +14323,8 @@ impl ComputerUseLinux {
         let _input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
         let result = match (input, chord) {
             (BackgroundInput::Text(text), _) => {
-                self.indicator.text("type_text", text, false).await;
+                // Terminals may be at an obscured password prompt, matching focused terminal masking.
+                self.indicator.text("type_text", text, true).await;
                 bg::terminal_send_text(channel, tty, text)
                     .await
                     .map_err(|error| format!("{route} on {}: {error:#}", tty.display()))
@@ -13847,7 +14334,7 @@ impl ComputerUseLinux {
                     ))
             }
             (BackgroundInput::Key(key), Some(chord)) => {
-                self.indicator.keys(key, false).await;
+                self.indicator.keys(key, true).await;
                 bg::terminal_send_key(channel, tty, chord)
                     .await
                     .map_err(|error| format!("{route} on {}: {error}", tty.display()))
@@ -14993,6 +15480,33 @@ fn identifier_target_mismatch_message(owner_pid: u32, target_pid: u32) -> String
     )
 }
 
+fn identifier_window_mismatch_message(
+    element_window: Option<&str>,
+    target_window: u64,
+    target_title: &str,
+) -> String {
+    match element_window {
+        Some(window_name) => format!(
+            "Did not act because element_identifier belongs to window {window_name:?}, not target window_id {target_window} ({target_title:?}). Call get_app_state for the target window and use an element_identifier from that result, or drop the window target."
+        ),
+        None => format!(
+            "Did not act because element_identifier belongs to another window of the same app, not target window_id {target_window} ({target_title:?}). Call get_app_state for the target window and use an element_identifier from that result, or drop the window target."
+        ),
+    }
+}
+
+fn identifier_snapshot_window_mismatch_message(snapshot_window: u64, target_window: u64) -> String {
+    format!(
+        "Did not act because element_identifier comes from window_id {snapshot_window}, not target window_id {target_window}. Call get_app_state for the target window and use an element_identifier from that result, or drop the window target."
+    )
+}
+
+fn identifier_window_unverified_message(target_window: u64) -> String {
+    format!(
+        "Did not act because element_identifier could not be tied to target window_id {target_window}. Call get_app_state for that window and use an element_index or element_identifier from that result, or drop the window target."
+    )
+}
+
 /// Refuse an element_identifier whose bus owner is known and is not the
 /// target pid. An unknown owner or target proceeds: the identifier names the
 /// object itself.
@@ -15010,21 +15524,42 @@ fn check_identifier_owner(
 
 /// Resolve a window-style element action target against a window listing.
 ///
-/// When the window listing itself is unavailable (GNOME without the Shell
-/// extension) and the call also passed a pid, the pid still proves
-/// ownership, so the check falls back to it. Without a pid it fails closed.
+/// When the window listing itself is unavailable, or comes from AT-SPI (GNOME
+/// without the Shell extension) and cannot settle the window, a pid passed in
+/// the call still proves ownership, so the check falls back to it. Without a
+/// pid it fails closed, and so does a `window_id` that is not listed.
 fn element_action_owner_from(
     windows: Result<Vec<WindowInfo>>,
     target: &WindowTarget,
 ) -> std::result::Result<ElementOwnerTarget, String> {
-    if windows.is_err() && target.pid.is_some() {
+    let pid_decides = match &windows {
+        Err(_) => true,
+        // AT-SPI knows neither the desktop file nor the window class, so a
+        // pid it cannot narrow to one window is no sign of a wrong target.
+        Ok(windows) => {
+            target.window_id.is_none()
+                && window_backend(windows.iter()) == GNOME_ATSPI_BACKEND
+                && resolve_window_target(windows, target).is_err()
+        }
+    };
+    if pid_decides && target.pid.is_some() {
         return Ok(ElementOwnerTarget::pid(target.pid));
     }
     windows
         .and_then(|windows| {
             let exact = names_one_window(&windows, target);
-            resolve_window_target(&windows, target)
-                .map(|window| ElementOwnerTarget::window(window, target.pid, exact))
+            resolve_window_target(&windows, target).map(|window| {
+                let mut owner = ElementOwnerTarget::window(window, target.pid, exact);
+                if let Some(pid) = owner.pid {
+                    owner.shared_process_windows = windows
+                        .iter()
+                        .filter(|other| other.pid == Some(pid))
+                        .take(2)
+                        .count()
+                        > 1;
+                }
+                owner
+            })
         })
         .map_err(|error| {
             let error = format!("{error:#}");
@@ -15060,14 +15595,19 @@ fn focus_owner_target(
     window_id: Option<u64>,
 ) -> ElementOwnerTarget {
     match focus {
-        Some(focus) => ElementOwnerTarget {
-            pid: focus_target_pid(Some(focus)).or(pid),
-            window: Some((
-                focus.requested_window.window_id,
-                focus.requested_window.backend.clone(),
-            )),
-            exact_window: window_id.is_some(),
-        },
+        Some(focus) => {
+            let resolved_pid = focus_target_pid(Some(focus)).or(pid);
+            ElementOwnerTarget {
+                pid: resolved_pid,
+                window: Some((
+                    focus.requested_window.window_id,
+                    focus.requested_window.backend.clone(),
+                )),
+                window_title: focus.requested_window.title.clone(),
+                shared_process_windows: resolved_pid.is_none(),
+                exact_window: window_id.is_some(),
+            }
+        }
         None => ElementOwnerTarget::pid(pid),
     }
 }
@@ -15239,17 +15779,66 @@ where
     }
 }
 
+const ATSPI_PORTAL_KEYBOARD_REFUSAL: &str = "Portal keyboard input needs the GNOME Shell extension to know which window receives it: AT-SPI does not see the focus of every app. Run setup_window_targeting. No input was sent.";
+
+/// A window target helps only when the backend can focus one.
+fn no_focused_window_message(backend: &str) -> &'static str {
+    if backend == GNOME_ATSPI_BACKEND {
+        ATSPI_PORTAL_KEYBOARD_REFUSAL
+    } else {
+        "Portal keyboard input requires a focused window before consent; pass a window target. No input was sent."
+    }
+}
+
+/// AT-SPI gives no window positions, so a capture could only be discarded.
+fn ensure_window_can_be_cropped(window: &WindowInfo) -> Result<()> {
+    if window.backend == GNOME_ATSPI_BACKEND {
+        anyhow::bail!(
+            "AT-SPI lists window_id {} without its position, so its screenshot cannot be cropped from the desktop. Take a full-desktop screenshot, or run setup_window_targeting to install the GNOME Shell extension.",
+            window.window_id
+        );
+    }
+    Ok(())
+}
+
+fn indicator_focus_pid(window: &WindowInfo) -> Option<u32> {
+    // AT-SPI can still report the previous app as active. Keep the indicator
+    // masked unless the compositor identifies the receiving window.
+    if window.backend == GNOME_ATSPI_BACKEND {
+        return None;
+    }
+    window.pid
+}
+
+/// Pins the focused window for portal keys that name no window.
+fn untargeted_portal_target(window: &WindowInfo) -> Result<WindowTarget> {
+    if window.backend == GNOME_ATSPI_BACKEND {
+        anyhow::bail!(ATSPI_PORTAL_KEYBOARD_REFUSAL);
+    }
+    let target = portal_focus_target(&WindowTarget::default(), window);
+    if !target.has_target() {
+        anyhow::bail!(
+            "Portal keyboard input could not preserve the receiving app. No input was sent."
+        );
+    }
+    Ok(target)
+}
+
 async fn window_list_output() -> ListWindowsOutput {
-    match list_windows().await {
-        Ok(windows) => {
+    match registry::list_windows_with_failures().await {
+        Ok(listing) => {
+            let windows = listing.windows;
             let backend = window_backend(windows.iter());
-            let note = registry::list_note(&backend);
+            let mut note = registry::list_note(&backend).to_string();
+            if let Some(missing) = gnome_atspi::unanswered_note(listing.unanswered_apps) {
+                note = format!("{note} {missing}.");
+            }
             ListWindowsOutput {
                 backend,
                 windows,
                 error: None,
                 permissions_hint: None,
-                note: note.to_string(),
+                note,
             }
         }
         Err(error) => {
@@ -16015,8 +16604,31 @@ async fn run_xdotool_with_timeout(
     args: &[String],
     command_timeout: Duration,
 ) -> XdotoolAttempt {
+    run_xdotool_with_input(program, args, None, command_timeout).await
+}
+
+async fn run_xdotool_with_stdin_timeout(
+    program: &Path,
+    args: &[String],
+    stdin: Vec<u8>,
+    command_timeout: Duration,
+) -> XdotoolAttempt {
+    run_xdotool_with_input(program, args, Some(stdin), command_timeout).await
+}
+
+async fn run_xdotool_with_input(
+    program: &Path,
+    args: &[String],
+    stdin: Option<Vec<u8>>,
+    command_timeout: Duration,
+) -> XdotoolAttempt {
     let mut command = TokioCommand::new(program);
     command.args(args);
+    command.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     command.kill_on_drop(true);
@@ -16025,16 +16637,27 @@ async fn run_xdotool_with_timeout(
     // A busy-file spawn error is transient, not "xdotool is unavailable"; do
     // not let it route input to the ydotool fallback.
     match crate::command_runner::spawn_retrying_busy(&mut command).await {
-        Ok(child) => XdotoolAttempt::Finished(
-            match crate::command_runner::output_child(child, "run xdotool", command_timeout)
-                .await
-                .map_err(|error| format!("{error:#}"))
-            {
+        Ok(child) => {
+            let output = match stdin {
+                Some(input) => {
+                    crate::command_runner::output_child_with_stdin(
+                        child,
+                        "run xdotool",
+                        command_timeout,
+                        input,
+                    )
+                    .await
+                }
+                None => {
+                    crate::command_runner::output_child(child, "run xdotool", command_timeout).await
+                }
+            };
+            XdotoolAttempt::Finished(match output.map_err(|error| format!("{error:#}")) {
                 Ok(output) if output.status.success() => Ok(output),
                 Ok(output) => Err(command_output_error("xdotool", output)),
                 Err(error) => Err(error),
-            },
-        ),
+            })
+        }
         Err(_) => XdotoolAttempt::Unavailable,
     }
 }
@@ -16090,8 +16713,15 @@ where
         .and_then(|result| result.map_err(|error| format!("{error:#}")));
     // Fold CRLF before the text is split, so no chunk ends inside one.
     let output = type_in_chunks(&fold_crlf(text), focus, |chunk| async move {
-        let args = xdotool_type_args_with_delay(&chunk, delay_ms);
-        match run_xdotool_with_timeout(program, &args, xdotool_type_timeout(&chunk, delay_ms)).await
+        let args = xdotool_type_args_with_delay(delay_ms);
+        let stdin = xdotool_type_stdin(&chunk);
+        match run_xdotool_with_stdin_timeout(
+            program,
+            &args,
+            stdin,
+            xdotool_type_timeout(&chunk, delay_ms),
+        )
+        .await
         {
             XdotoolAttempt::Unavailable => Ok(None),
             XdotoolAttempt::Finished(result) => result.map(Some),
@@ -16253,19 +16883,23 @@ async fn hyprland_wtype_delivery(
     text: &str,
     probe: impl Future<Output = Option<FocusProbe>>,
 ) -> std::result::Result<WtypeTextMode, String> {
+    let has_control = text.chars().any(char::is_control);
     let probe = timeout(WTYPE_FOCUS_TIMEOUT, probe).await.ok().flatten();
     if let Some(FocusProbe::Found(element)) = probe.as_ref() {
         match classify_wtype_field(element) {
             WtypeFieldKind::Password => return Err("Literal text was not sent: wtype argument mode is disabled for password fields. Use set_value on an editable field.".to_string()),
-            WtypeFieldKind::NonSecretText => return Ok(WtypeTextMode::Argument),
-            WtypeFieldKind::Ambiguous => {}
+            WtypeFieldKind::NonSecretText if !has_control => return Ok(WtypeTextMode::Argument),
+            WtypeFieldKind::NonSecretText | WtypeFieldKind::Ambiguous => {}
         }
     }
-    // Terminals and generic text roles remain ambiguous even with AT-SPI.
-    // Keep their stdin route, bounded to a single wtype batch so no mid-text
-    // keymap refresh is needed. Ambiguous text must never be exposed in argv.
+    // Terminals, generic text roles, and text with control characters (which
+    // can move focus into a password field mid-call) remain on the private
+    // stdin route, bounded to a single wtype batch so no mid-text keymap
+    // refresh is needed. Ambiguous text must never be exposed in argv.
     if text.chars().count() <= WTYPE_STDIN_MAX_CHARS {
         Ok(WtypeTextMode::Stdin)
+    } else if has_control {
+        Err(format!("Literal text was not sent: text containing control characters cannot use wtype argument mode. Hyprland's private stdin fallback accepts at most {WTYPE_STDIN_MAX_CHARS} Unicode characters per call to avoid keymap-refresh corruption. Send smaller calls or separate key presses with press_key."))
     } else {
         Err(format!("Literal text was not sent: the focused field could not be classified. Hyprland's private stdin fallback accepts at most {WTYPE_STDIN_MAX_CHARS} Unicode characters per call to avoid keymap-refresh corruption. Send smaller calls and verify each one, or enable the target's accessibility support."))
     }
@@ -16475,18 +17109,21 @@ fn xdotool_type_delay_ms_value(primary: Option<&str>, standalone: Option<&str>) 
         .unwrap_or(XDOTOOL_TYPE_DELAY_MS)
 }
 
-fn xdotool_type_args_with_delay(text: &str, delay_ms: u64) -> Vec<String> {
-    // XTEST maps LF to Linefeed, which editors ignore. CR maps to Return.
-    // Fold CRLF first so a Windows line ending still inserts one newline.
-    let text = text.replace("\r\n", "\n").replace('\n', "\r");
+fn xdotool_type_args_with_delay(delay_ms: u64) -> Vec<String> {
     vec![
         "type".to_string(),
         "--clearmodifiers".to_string(),
         "--delay".to_string(),
         delay_ms.to_string(),
-        "--".to_string(),
-        text,
+        "--file".to_string(),
+        "-".to_string(),
     ]
+}
+
+fn xdotool_type_stdin(text: &str) -> Vec<u8> {
+    // XTEST maps LF to Linefeed, which editors ignore. CR maps to Return.
+    // Fold CRLF first so a Windows line ending still inserts one newline.
+    text.replace("\r\n", "\n").replace('\n', "\r").into_bytes()
 }
 
 /// `xdotool type` spends about `delay_ms` per character, so long inputs need
@@ -17130,6 +17767,12 @@ mod tests {
 case "${0##*/}" in
   systemctl) exit 0 ;;
   gnome-screenshot) printf 'capture\n' >> "$CUL_POINTER_TEST_CAPTURE_LOG"; exit 1 ;;
+  xdotool)
+    if [ "$1" = type ]; then
+      text=$(cat)
+      printf '%s %s << %s\n' "${0##*/}" "$*" "$text" >> "$CUL_POINTER_TEST_LOG"
+      exit 0
+    fi ;;
   ydotool)
     case "$1" in help|--help) printf '%s\n' click mousemove type key debug; exit 0 ;; esac
     # Like ydotool, fail when no daemon socket exists.
@@ -17379,12 +18022,15 @@ else echo '_NET_ACTIVE_WINDOW: window id # 0x2'; fi
         let (first, rest) = FOCUS_RACE_TEXT.split_at(FOCUS_CHECK_CHARS);
         let typed = run_focus_race(&harness, "type_text", FIRST_FOCUS_CHECK + 1);
         assert_eq!(typed.lines().count(), 1, "{typed}");
-        assert!(typed.ends_with(&format!(" -- {first}\n")), "{typed}");
+        assert!(
+            typed.ends_with(&format!(" --file - << {first}\n")),
+            "{typed}"
+        );
 
         let typed = run_focus_race(&harness, "type_text", 99);
         let pieces: String = typed
             .lines()
-            .map(|line| line.split_once(" -- ").unwrap().1)
+            .map(|line| line.split_once(" --file - << ").unwrap().1)
             .collect();
         assert_eq!(pieces, format!("{first}{rest}"));
     }
@@ -17659,6 +18305,36 @@ case "$*" in *"-- 5001 1301"*) echo "xdotool: test failure" >&2; exit 1 ;; esac
     #[test]
     fn uinput_drag_endpoints_get_off_screen_and_gap_notes() {
         run_drag_gap_child("uinput-drag-gap");
+    }
+
+    /// A drag that names a window sends nothing when that window can't be
+    /// focused: on a normal call, and on the background call that falls back
+    /// to focused input after the notice.
+    #[test]
+    fn drag_to_a_window_that_cannot_be_focused_sends_nothing() {
+        let harness = PointerChildHarness::new("cul-drag-target");
+        let run = harness.run(
+            "server::tests::pointer_dispatch_child",
+            "drag-unfocusable-target",
+            |command| {
+                command
+                    .env("WAYLAND_DISPLAY", "")
+                    .env("XDG_SESSION_TYPE", "x11");
+            },
+        );
+        assert!(!run.captured);
+        // Only the drag without a target.
+        assert_eq!(
+            run.commands.matches("xdotool mousedown 1").count(),
+            1,
+            "{}",
+            run.commands
+        );
+        assert!(
+            run.commands.starts_with("xdotool mousemove -- 5 5\n"),
+            "{}",
+            run.commands
+        );
     }
 
     #[tokio::test]
@@ -18028,6 +18704,43 @@ case "$*" in *"-- 5001 1301"*) echo "xdotool: test failure" >&2; exit 1 ;; esac
                         "it goes through the remote desktop portal"
                     );
                 }
+            }
+            "drag-unfocusable-target" => {
+                let drag = |target: serde_json::Value| {
+                    let mut params = serde_json::json!({
+                        "start_x": 100, "start_y": 100, "end_x": 200, "end_y": 200,
+                    });
+                    params
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(target.as_object().unwrap().clone());
+                    let params: DragParams = serde_json::from_value(params).unwrap();
+                    async {
+                        let result = Box::pin(backend.drag(Parameters(params))).await.unwrap();
+                        result.structured_content.unwrap()
+                    }
+                };
+                let background = serde_json::json!({"window_id": 7, "delivery": "background"});
+                let refusal = "Did not send input because the target window could not be focused";
+
+                let normal = drag(serde_json::json!({"window_id": 7})).await;
+                assert_eq!(normal["ok"], false, "{normal}");
+                let message = normal["message"].as_str().unwrap();
+                assert!(message.starts_with(refusal), "{message}");
+
+                let notice = drag(background.clone()).await;
+                assert_eq!(notice["ok"], false, "{notice}");
+                assert_eq!(notice["background"]["retry_to_continue"], true, "{notice}");
+
+                let repeated = drag(background).await;
+                assert_eq!(repeated["ok"], false, "{repeated}");
+                assert_eq!(repeated["background"]["used"], false, "{repeated}");
+                let message = repeated["message"].as_str().unwrap();
+                assert!(message.starts_with(refusal), "{message}");
+
+                // The same route does send a drag that names no window.
+                let untargeted = drag(serde_json::json!({"start_x": 5, "start_y": 5})).await;
+                assert_eq!(untargeted["ok"], true, "{untargeted}");
             }
             "x11-drag-gap" | "ydotool-drag-gap" | "uinput-drag-gap" => {
                 use crate::abs_pointer::{tests::RecordedEvents, AbsPointer};
@@ -20008,6 +20721,16 @@ esac
         );
     }
 
+    #[test]
+    fn background_input_is_refused_only_for_windows_listed_by_atspi() {
+        let mut window = window_info(7, Some("Terminal"), None, None, Some(1));
+        assert_eq!(background_window_refusal(&window), None);
+        window.backend = GNOME_ATSPI_BACKEND.to_string();
+        assert!(background_window_refusal(&window)
+            .unwrap()
+            .starts_with("Nothing was sent: AT-SPI lists window_id 7"));
+    }
+
     #[tokio::test]
     async fn app_id_authoritative_window_rejection_cannot_use_accessibility_fallback() {
         let backend = ComputerUseLinux::default();
@@ -20045,6 +20768,62 @@ esac
                 })
                 .await;
             assert_eq!(filter.as_deref(), Some(":1.40/root"));
+        }
+    }
+
+    #[tokio::test]
+    async fn app_id_that_atspi_does_not_know_leaves_the_pid_or_the_app_name_to_decide() {
+        let backend = ComputerUseLinux::default();
+        let window = |window_id, app: &str, pid| {
+            let mut window = window_info(window_id, Some("Draft"), Some(app), None, Some(pid));
+            window.backend = GNOME_ATSPI_BACKEND.to_string();
+            window
+        };
+        let one = vec![window(1, "gnome-text-editor", 7)];
+        let two = vec![
+            window(1, "gnome-text-editor", 7),
+            window(2, "gnome-text-editor", 7),
+        ];
+        let kwrite = vec![window(1, "KWrite", 7)];
+        let editor = "org.gnome.TextEditor";
+        for (windows, target, expected) in [
+            (
+                &one,
+                serde_json::json!({ "pid": 7, "app_id": editor }),
+                None,
+            ),
+            (
+                &two,
+                serde_json::json!({ "pid": 7, "app_id": editor }),
+                None,
+            ),
+            (
+                &kwrite,
+                serde_json::json!({ "app_id": "org.kde.kwrite" }),
+                Some(":1.40/root"),
+            ),
+            (
+                &one,
+                serde_json::json!({ "app_id": editor }),
+                Some(UNMATCHABLE_ACCESSIBILITY_APP_FILTER),
+            ),
+            (
+                &one,
+                serde_json::json!({ "window_id": 9, "pid": 7, "app_id": editor }),
+                Some(UNMATCHABLE_ACCESSIBILITY_APP_FILTER),
+            ),
+        ] {
+            let params: GetAppStateParams = serde_json::from_value(target.clone()).unwrap();
+            let requested = params.window_target();
+            let filter = backend
+                .resolve_accessibility_app_filter_with(
+                    &params,
+                    resolve_window_target(windows, &requested).ok(),
+                    listing_rules_out_app_id(windows, &requested),
+                    || async { Ok(vec![accessible_app(":1.40/root", "KWrite")]) },
+                )
+                .await;
+            assert_eq!(filter.as_deref(), expected, "{target}");
         }
     }
 
@@ -20172,8 +20951,33 @@ esac
             })
             .await;
         assert_eq!(filter.as_deref(), Some("Qt app"));
+        // The title of a pidless window is looked up among window names; the
+        // same text given as an app name stays an app name.
+        assert_eq!(
+            split_window_filter(filter.clone(), &params, Some(&pidless)),
+            (None, Some("Qt app".to_string()))
+        );
+        let named: GetAppStateParams = serde_json::from_value(
+            serde_json::json!({ "app_name_or_bundle_identifier": "Qt app" }),
+        )
+        .unwrap();
+        assert_eq!(
+            split_window_filter(filter, &named, Some(&pidless)),
+            (Some("Qt app".to_string()), None)
+        );
 
+        // So is the class of one without a title.
         pidless.title = None;
+        pidless.wm_class = Some("code".to_string());
+        assert_eq!(
+            split_window_filter(Some("code".to_string()), &params, Some(&pidless)),
+            (None, Some("code".to_string()))
+        );
+        assert_eq!(
+            window_lookup(Some(&pidless)),
+            Some(AppLookup::App("code".to_string()))
+        );
+
         pidless.app_id = None;
         pidless.wm_class = None;
         let filter = backend
@@ -21372,6 +22176,13 @@ esac
         assert!(!gnome_element_mapping_required(true, true, extension, kwin));
         assert!(!gnome_element_mapping_required(true, false, kwin, None));
         assert!(gnome_element_mapping_required(true, true, introspect, None));
+        // A list without positions must not let an element click through.
+        assert!(gnome_element_mapping_required(
+            true,
+            true,
+            Some(GNOME_ATSPI_BACKEND),
+            None
+        ));
     }
 
     #[test]
@@ -22858,24 +23669,21 @@ esac
         // Issue #147: `--delay 0` delivers characters out of order on some X
         // servers. The default must stay non-zero.
         const { assert!(XDOTOOL_TYPE_DELAY_MS > 0) };
-        let text = "x".repeat(10_000);
-        let args = xdotool_type_args_with_delay(&text, XDOTOOL_TYPE_DELAY_MS);
+        let args = xdotool_type_args_with_delay(XDOTOOL_TYPE_DELAY_MS);
 
         assert_eq!(
-            &args[..5],
-            ["type", "--clearmodifiers", "--delay", "12", "--"]
+            args,
+            ["type", "--clearmodifiers", "--delay", "12", "--file", "-"]
         );
         assert_eq!(args[3], XDOTOOL_TYPE_DELAY_MS.to_string());
-        assert_eq!(args[5], text);
     }
 
     #[test]
     fn xdotool_type_uses_return_for_lf_and_crlf() {
-        let args = xdotool_type_args_with_delay("L1\nL2\r\nL3\r", 12);
-        assert_eq!(args[5], "L1\rL2\rL3\r");
+        assert_eq!(xdotool_type_stdin("L1\nL2\r\nL3\r"), b"L1\rL2\rL3\r");
         assert_eq!(
-            xdotool_type_args_with_delay("quotes '\" and literal \\n: שלום", 12)[5],
-            "quotes '\" and literal \\n: שלום"
+            xdotool_type_stdin("quotes '\" and literal \\n: שלום"),
+            "quotes '\" and literal \\n: שלום".as_bytes()
         );
     }
 
@@ -22936,7 +23744,7 @@ esac
     async fn unavailable_xdotool_uses_ydotool_fallback() {
         let result = run_xdotool_or_fallback(
             Path::new("/definitely/missing/xdotool"),
-            &xdotool_type_args_with_delay("text", XDOTOOL_TYPE_DELAY_MS),
+            &xdotool_type_args_with_delay(XDOTOOL_TYPE_DELAY_MS),
             || async {
                 TokioCommand::new("sh")
                     .args(["-c", "exit 0"])
@@ -22950,6 +23758,51 @@ esac
 
         assert_eq!(result.backend, KeyboardCommandBackend::Ydotool);
         assert!(result.output.status.success());
+    }
+
+    #[tokio::test]
+    async fn xdotool_type_passes_text_on_stdin_not_in_process_arguments() {
+        let dir = std::env::temp_dir().join(format!(
+            "codex-computer-use-linux-xdotool-stdin-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ));
+        std::fs::create_dir_all(&dir).expect("create command test directory");
+        let xdotool = dir.join("xdotool");
+        let args_file = dir.join("args");
+        let stdin_file = dir.join("stdin");
+        publish_fake_executable(
+            &xdotool,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
+                args_file.display(),
+                stdin_file.display()
+            ),
+        );
+
+        let (result, _) = run_xdotool_type_with_input_check(
+            &xdotool,
+            "dummy-secret\nline2",
+            12,
+            None,
+            || async { panic!("available xdotool must not fall back") },
+        )
+        .await
+        .expect("xdotool should succeed");
+
+        assert_eq!(result.backend, KeyboardCommandBackend::Xdotool);
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        let argv: Vec<&str> = args.lines().collect();
+        assert_eq!(
+            argv,
+            ["type", "--clearmodifiers", "--delay", "12", "--file", "-"],
+            "typed text must not appear in process arguments: {argv:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&stdin_file).unwrap(),
+            "dummy-secret\rline2"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -23199,6 +24052,207 @@ esac
             WtypeTextMode::Stdin,
             "timeout must not reject all input"
         );
+    }
+
+    #[tokio::test]
+    async fn hyprland_wtype_routes_text_with_control_characters_to_stdin() {
+        let entry = || {
+            Some(FocusProbe::Found(FocusedElementSummary {
+                role: "entry".to_string(),
+                name: None,
+                editable: true,
+                states: vec!["focused".to_string(), "editable".to_string()],
+                is_terminal: false,
+            }))
+        };
+        for text in ["dummy-user\tdummy-password", "dummy-user\ndummy-password"] {
+            let mode = hyprland_wtype_delivery(text, async { entry() })
+                .await
+                .unwrap();
+            assert_eq!(mode, WtypeTextMode::Stdin, "{text:?}");
+        }
+        let long_with_tab = format!("a\t{}", "x".repeat(WTYPE_STDIN_MAX_CHARS));
+        let error = hyprland_wtype_delivery(&long_with_tab, async { entry() })
+            .await
+            .unwrap_err();
+        assert!(error.contains("100 Unicode characters"), "{error}");
+        let plain = hyprland_wtype_delivery("dummy-user", async { entry() })
+            .await
+            .unwrap();
+        assert_eq!(plain, WtypeTextMode::Argument);
+    }
+
+    #[tokio::test]
+    async fn background_terminal_masks_indicator_text_and_keys() {
+        use std::os::unix::net::UnixDatagram;
+        let dir = crate::test_sockets::socket_fixture(
+            &format!("cul-bg-term-ind-{}", std::process::id()),
+            crate::indicator::SOCKET_NAME,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let overlay_path = dir.join(crate::indicator::SOCKET_NAME);
+        let overlay = UnixDatagram::bind(&overlay_path).unwrap();
+        overlay
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let tmux_sock = dir.join("tmux.sock");
+        let tty_file = dir.join("pane.tty");
+        let status = std::process::Command::new("tmux")
+            .args([
+                "-S",
+                tmux_sock.to_str().unwrap(),
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                "indtest",
+                "-x",
+                "80",
+                "-y",
+                "24",
+                &format!(
+                    "sh -c 'tty > \"{}\"; exec cat >/dev/null'",
+                    tty_file.display()
+                ),
+            ])
+            .status()
+            .expect("spawn tmux");
+        assert!(status.success(), "tmux new-session failed");
+        let mut pane_tty = String::new();
+        for _ in 0..50 {
+            if let Ok(contents) = std::fs::read_to_string(&tty_file) {
+                let trimmed = contents.trim();
+                if !trimmed.is_empty() {
+                    pane_tty = trimmed.to_string();
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!pane_tty.is_empty(), "pane tty was not recorded");
+
+        let server = ComputerUseLinux {
+            indicator: Arc::new(crate::indicator::Indicator::for_test_socket(&overlay_path)),
+            ..ComputerUseLinux::default()
+        };
+        let text_res = server
+            .background_terminal(
+                Path::new(&pane_tty),
+                None,
+                BackgroundInput::Text("dummy-sudo-secret"),
+                None,
+            )
+            .await;
+        let chord = crate::background_input::Chord {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+            key: "s".to_string(),
+        };
+        let key_res = server
+            .background_terminal(
+                Path::new(&pane_tty),
+                None,
+                BackgroundInput::Key("s"),
+                Some(&chord),
+            )
+            .await;
+
+        let _ = std::process::Command::new("tmux")
+            .args(["-S", tmux_sock.to_str().unwrap(), "kill-server"])
+            .status();
+
+        assert!(text_res.is_ok(), "{text_res:?}");
+        assert!(key_res.is_ok(), "{key_res:?}");
+
+        let mut buf = [0u8; 512];
+        let len = overlay.recv(&mut buf).unwrap();
+        let text_event: crate::indicator::IndicatorEvent =
+            serde_json::from_slice(&buf[..len]).unwrap();
+        assert_eq!(
+            text_event.text.as_deref(),
+            Some("••••••••"),
+            "background terminal text must be masked: {text_event:?}"
+        );
+        let len = overlay.recv(&mut buf).unwrap();
+        let key_event: crate::indicator::IndicatorEvent =
+            serde_json::from_slice(&buf[..len]).unwrap();
+        assert_eq!(
+            key_event.keys,
+            vec!["••••••••"],
+            "background terminal keys must be masked: {key_event:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn background_browser_tab_masks_indicator_keys() {
+        use std::os::unix::net::UnixDatagram;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = crate::test_sockets::socket_fixture(
+            &format!("cul-bg-tab-ind-{}", std::process::id()),
+            crate::indicator::SOCKET_NAME,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let overlay_path = dir.join(crate::indicator::SOCKET_NAME);
+        let overlay = UnixDatagram::bind(&overlay_path).unwrap();
+        overlay
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fake_devtools = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req).await;
+                let body = r#"[{"id":"tab1","type":"page","title":"Login","url":"https://example.invalid"}]"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+            // Drop any second connection (WebSocket attempt); the indicator
+            // event is already emitted before press_key connects.
+            if let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+
+        let server = ComputerUseLinux {
+            indicator: Arc::new(crate::indicator::Indicator::for_test_socket(&overlay_path)),
+            ..ComputerUseLinux::default()
+        };
+        let chord = crate::background_input::Chord {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+            key: "p".to_string(),
+        };
+        let _ = server
+            .background_browser_tab_on_port(port, "tab1", BackgroundInput::Key("p"), Some(&chord))
+            .await;
+        let _ = fake_devtools.await;
+
+        let mut buf = [0u8; 512];
+        let len = overlay.recv(&mut buf).unwrap();
+        let key_event: crate::indicator::IndicatorEvent =
+            serde_json::from_slice(&buf[..len]).unwrap();
+        assert_eq!(
+            key_event.keys,
+            vec!["••••••••"],
+            "background browser tab keys must be masked: {key_event:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -24313,6 +25367,10 @@ case "$mode" in
     printf '0x00000001 0 %s 0 0 100 100 other.Other host Window 1\n0x00000003 0 %s 0 0 100 100 other.Other host Window 3\n' "$fixture_pid" "$fixture_pid"
     exit 0
     ;;
+  single)
+    printf '0x00000001 0 %s 0 0 100 100 other.Other host Renamed Window 1\n' "$fixture_pid"
+    exit 0
+    ;;
   pidless) pid=0 ;;
   proxied)
     printf '0x00000009 0 999999 0 0 100 100 other.Other host Other app\n'
@@ -24394,20 +25452,33 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
         let address = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
         let other = zbus::connection::Builder::address(address.as_str())
             .unwrap()
-            .serve_at(
-                ROOT_PATH,
-                FixtureAccessible {
-                    name: "Other app".to_string(),
-                    role: "application",
-                    children: Vec::new(),
-                    has_action: false,
-                    application: None,
-                },
-            )
-            .unwrap()
             .build()
             .await
             .unwrap();
+        let window_path = "/org/a11y/atspi/accessible/window";
+        let window_ref = (
+            other.unique_name().unwrap().to_string(),
+            window_path.try_into().unwrap(),
+        );
+        for (path, name, role, children) in [
+            (window_path, "Other app", "frame", Vec::new()),
+            (ROOT_PATH, "other", "application", vec![window_ref]),
+        ] {
+            other
+                .object_server()
+                .at(
+                    path,
+                    FixtureAccessible {
+                        name: name.to_string(),
+                        role,
+                        children,
+                        has_action: false,
+                        application: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
         let roots = env::var("CUL_PID_FIXTURE_ROOTS").unwrap();
         let children = roots
             .split(',')
@@ -24526,7 +25597,7 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
             .iter()
             .map(|node| node["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["Other app"], "{proxied}");
+        assert_eq!(names, ["other", "Other app"], "{proxied}");
         assert_eq!(server.last_snapshot.lock().unwrap().pid, None);
         assert!(!proxied["message"]
             .as_str()
@@ -24548,7 +25619,7 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
             .await;
         assert_eq!(
             observation.accessibility_tree_raw_count,
-            Some(1),
+            Some(2),
             "{observation:?}; {notes:?}"
         );
         assert_eq!(server.last_snapshot.lock().unwrap().pid, None);
@@ -24574,7 +25645,7 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
             .await;
         assert_eq!(
             observation.accessibility_tree_raw_count,
-            Some(1),
+            Some(2),
             "{observation:?}; {notes:?}"
         );
 
@@ -24750,10 +25821,11 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
         assert_eq!(bound.owner.pid, Some(target_pid));
         assert_eq!(bound.owner.window_id, Some(8));
 
-        // A raw identifier may pass the pidless target check without an
-        // observed window; sharing the process is not proof of that window.
+        // An uncached raw identifier cannot be tied to an exact pidless window
+        // target, so check_element_action_target fails closed and observation
+        // binding does not claim that window.
         let uncached_ref = format!("{}{ROOT_PATH}", roots.split(',').next().unwrap());
-        server
+        assert!(server
             .check_element_action_target(
                 &requested,
                 None,
@@ -24762,7 +25834,7 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
                 ElementResolvePurpose::Action,
             )
             .await
-            .unwrap();
+            .is_err());
         let bound = server
             .element_observation_target(&requested, &uncached_ref, None)
             .await
@@ -24893,9 +25965,9 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
                 .map(|node| node["name"].as_str().unwrap())
                 .collect::<Vec<_>>();
             let expected = if window_targeted {
-                vec!["Other app", "Window 1", "Popup action"]
+                vec!["other", "Window 1", "Popup action"]
             } else {
-                vec!["Other app", "Window 1", "Window 3", "Popup action"]
+                vec!["other", "Window 1", "Window 3", "Popup action"]
             };
             assert_eq!(names, expected);
             assert_eq!(std::fs::read_to_string(&windows_path).unwrap(), "");
@@ -24952,7 +26024,7 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
             .iter()
             .map(|node| node["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(names, ["Other app", "Window 1", "Popup action"]);
+        assert_eq!(names, ["other", "Window 1", "Popup action"]);
         assert_eq!(
             server.last_snapshot.lock().unwrap().window_scope.as_deref(),
             Some("Window 1")
@@ -24960,6 +26032,337 @@ printf '0x00000007 0 %s 0 0 100 100 first.First host Target 7\n0x00000008 0 %s 0
         assert_eq!(
             server.snapshot_window(),
             Some((1, registry::X11_BACKEND.to_string()))
+        );
+
+        // Regression: a raw element_identifier from Window 1
+        // must be refused when perform_action or set_value explicitly targets
+        // Window 3 of the same process, even though both windows share a PID.
+        struct FixtureNestedAccessible {
+            name: String,
+            role: &'static str,
+            parent: (String, OwnedObjectPath),
+            application: (String, OwnedObjectPath),
+        }
+
+        #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+        impl FixtureNestedAccessible {
+            #[zbus(property)]
+            fn child_count(&self) -> i32 {
+                0
+            }
+
+            #[zbus(property)]
+            fn name(&self) -> &str {
+                &self.name
+            }
+
+            #[zbus(property)]
+            fn parent(&self) -> (String, OwnedObjectPath) {
+                self.parent.clone()
+            }
+
+            fn get_role(&self) -> atspi::Role {
+                atspi::Role::Button
+            }
+
+            fn get_role_name(&self) -> &str {
+                self.role
+            }
+
+            fn get_application(&self) -> ((String, OwnedObjectPath),) {
+                (self.application.clone(),)
+            }
+
+            fn get_interfaces(&self) -> Vec<&str> {
+                vec!["org.a11y.atspi.Accessible", "org.a11y.atspi.Action"]
+            }
+        }
+
+        let button_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_for_action = Arc::clone(&button_hits);
+        other
+            .object_server()
+            .at(
+                "/window_1_btn",
+                FixtureNestedAccessible {
+                    name: "Window 1 Button".to_string(),
+                    role: "push button",
+                    parent: (name.clone(), "/window_1".try_into().unwrap()),
+                    application: (name.clone(), ROOT_PATH.try_into().unwrap()),
+                },
+            )
+            .await
+            .unwrap();
+        other
+            .object_server()
+            .at(
+                "/window_1_btn",
+                FixtureAction(Box::new(move || {
+                    hits_for_action.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+            .await
+            .unwrap();
+
+        std::fs::write(&windows_path, format!("action {}", std::process::id())).unwrap();
+        let btn_ref = format!("{name}/window_1_btn");
+
+        // Positive control: targeting Window 1 succeeds and invokes the action.
+        let ok_params: ActionParams = serde_json::from_value(serde_json::json!({
+            "element_identifier": btn_ref,
+            "window_id": 1,
+        }))
+        .unwrap();
+        let ok_result = server
+            .perform_action(Parameters(ok_params))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(ok_result["ok"], true, "{ok_result}");
+        assert_eq!(button_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Cross-window perform_action targeting Window 3 by window_id must be refused.
+        let bad_action: ActionParams = serde_json::from_value(serde_json::json!({
+            "element_identifier": btn_ref,
+            "window_id": 3,
+        }))
+        .unwrap();
+        let bad_action_result = server
+            .perform_action(Parameters(bad_action))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(
+            bad_action_result["ok"], false,
+            "perform_action must refuse element_identifier from Window 1 when targeting Window 3: {bad_action_result}"
+        );
+        assert_eq!(
+            button_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "refused cross-window perform_action must not invoke Window 1's button"
+        );
+
+        // Cross-window set_value targeting Window 3 by window_id must be refused before AT-SPI write.
+        let bad_set: SetValueParams = serde_json::from_value(serde_json::json!({
+            "element_identifier": btn_ref,
+            "window_id": 3,
+            "value": "dummy-mismatch",
+        }))
+        .unwrap();
+        let bad_set_result = server
+            .set_value(Parameters(bad_set))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(
+            bad_set_result["ok"], false,
+            "set_value must refuse element_identifier from Window 1 when targeting Window 3: {bad_set_result}"
+        );
+        assert!(
+            bad_set_result["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Window 1"),
+            "set_value refusal should name the mismatched window: {bad_set_result}"
+        );
+
+        // Kept sibling popups (both a direct menu item and a Chromium-style
+        // window-role popup) from a narrowed Window 1 snapshot are accepted for
+        // window_id 1 and refused for window_id 3.
+        let popup_window_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_for_popup = Arc::clone(&popup_window_hits);
+        other
+            .object_server()
+            .at(
+                "/popup_window",
+                FixtureAccessible {
+                    name: String::new(),
+                    role: "window",
+                    children: vec![(name.clone(), "/popup_window_btn".try_into().unwrap())],
+                    has_action: false,
+                    application: Some((name.clone(), ROOT_PATH.try_into().unwrap())),
+                },
+            )
+            .await
+            .unwrap();
+        other
+            .object_server()
+            .at(
+                "/popup_window_btn",
+                FixtureNestedAccessible {
+                    name: "Popup Window Button".to_string(),
+                    role: "push button",
+                    parent: (name.clone(), "/popup_window".try_into().unwrap()),
+                    application: (name.clone(), ROOT_PATH.try_into().unwrap()),
+                },
+            )
+            .await
+            .unwrap();
+        other
+            .object_server()
+            .at(
+                "/popup_window_btn",
+                FixtureAction(Box::new(move || {
+                    hits_for_popup.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+            .await
+            .unwrap();
+        other
+            .object_server()
+            .interface::<_, FixtureAccessible>(ROOT_PATH)
+            .await
+            .unwrap()
+            .get_mut()
+            .await
+            .children = ["/window_1", "/window_3", "/popup", "/popup_window"]
+            .into_iter()
+            .map(|path| (name.clone(), path.try_into().unwrap()))
+            .collect();
+
+        let popup_window_btn_ref = format!("{name}/popup_window_btn");
+        assert_eq!(
+            crate::atspi_tree::verify_object_ref_window(&popup_window_btn_ref, "Window 1").await,
+            crate::atspi_tree::ElementWindowMatch::Unverified
+        );
+        let popup_ref = format!("{name}/popup");
+        for target_ref in [&popup_ref, &popup_window_btn_ref] {
+            std::fs::write(&windows_path, format!("action {}", std::process::id())).unwrap();
+            let observed_w1 = super::tests::app_state_value(
+                &server,
+                serde_json::json!({"window_id": 1, "include_screenshot": false}),
+            )
+            .await;
+            assert!(
+                observed_w1["accessibility_error"].is_null(),
+                "{observed_w1}"
+            );
+            let popup_ok: ActionParams = serde_json::from_value(serde_json::json!({
+                "element_identifier": target_ref,
+                "window_id": 1,
+            }))
+            .unwrap();
+            let popup_ok_result = server
+                .perform_action(Parameters(popup_ok))
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert_eq!(
+                popup_ok_result["ok"], true,
+                "kept popup {target_ref} from Window 1 snapshot must succeed for window_id 1: {popup_ok_result}"
+            );
+            std::fs::write(&windows_path, format!("action {}", std::process::id())).unwrap();
+            let observed_w1 = super::tests::app_state_value(
+                &server,
+                serde_json::json!({"window_id": 1, "include_screenshot": false}),
+            )
+            .await;
+            assert!(
+                observed_w1["accessibility_error"].is_null(),
+                "{observed_w1}"
+            );
+            let popup_other: ActionParams = serde_json::from_value(serde_json::json!({
+                "element_identifier": target_ref,
+                "window_id": 3,
+            }))
+            .unwrap();
+            let popup_other_result = server
+                .perform_action(Parameters(popup_other))
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert_eq!(
+                popup_other_result["ok"], false,
+                "kept popup {target_ref} from Window 1 snapshot must be refused for window_id 3: {popup_other_result}"
+            );
+        }
+        assert_eq!(
+            popup_window_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // Single-window app whose AT-SPI window name differs from compositor
+        // title returns Unverified (not Mismatch) so single-window PID proves ownership.
+        other
+            .object_server()
+            .interface::<_, FixtureAccessible>(ROOT_PATH)
+            .await
+            .unwrap()
+            .get_mut()
+            .await
+            .children = vec![(name.clone(), "/window_1".try_into().unwrap())];
+        assert_eq!(
+            crate::atspi_tree::verify_object_ref_window(&btn_ref, "Renamed Window 1").await,
+            crate::atspi_tree::ElementWindowMatch::Unverified
+        );
+        std::fs::write(&windows_path, format!("single {}", std::process::id())).unwrap();
+        let renamed_ok: ActionParams = serde_json::from_value(serde_json::json!({
+            "element_identifier": btn_ref,
+            "window_id": 1,
+        }))
+        .unwrap();
+        let renamed_ok_result = server
+            .perform_action(Parameters(renamed_ok))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(
+            renamed_ok_result["ok"], true,
+            "single-window app with renamed compositor title must succeed via PID: {renamed_ok_result}"
+        );
+        assert_eq!(button_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Unreadable sibling window must fail closed as Unverified instead of
+        // shrinking the window list and matching a substring title.
+        other
+            .object_server()
+            .at(
+                "/window_docs_settings",
+                FixtureAccessible {
+                    name: "Docs - Settings".to_string(),
+                    role: "frame",
+                    children: vec![(name.clone(), "/docs_settings_btn".try_into().unwrap())],
+                    has_action: false,
+                    application: Some((name.clone(), ROOT_PATH.try_into().unwrap())),
+                },
+            )
+            .await
+            .unwrap();
+        other
+            .object_server()
+            .at(
+                "/docs_settings_btn",
+                FixtureNestedAccessible {
+                    name: "Settings Button".to_string(),
+                    role: "push button",
+                    parent: (name.clone(), "/window_docs_settings".try_into().unwrap()),
+                    application: (name.clone(), ROOT_PATH.try_into().unwrap()),
+                },
+            )
+            .await
+            .unwrap();
+        other
+            .object_server()
+            .interface::<_, FixtureAccessible>(ROOT_PATH)
+            .await
+            .unwrap()
+            .get_mut()
+            .await
+            .children = [
+            (name.clone(), "/missing_sibling".try_into().unwrap()),
+            (name.clone(), "/window_docs_settings".try_into().unwrap()),
+        ]
+        .into();
+        let docs_btn_ref = format!("{name}/docs_settings_btn");
+        assert_eq!(
+            crate::atspi_tree::verify_object_ref_window(&docs_btn_ref, "Docs").await,
+            crate::atspi_tree::ElementWindowMatch::Unverified
         );
     }
 }
@@ -25149,6 +26552,7 @@ mod action_recovery_tests {
                 app_filter_matched: true,
                 truncated: false,
                 window_scope: None,
+                matched_by_window_title: false,
             },
             target_pid,
             window: None,
@@ -27044,6 +28448,64 @@ mod node_target_scope_tests {
     }
 
     #[test]
+    fn several_windows_listed_by_atspi_fall_back_to_a_passed_pid() {
+        let listed = |backend: &str| {
+            [10, 20].map(|window_id| {
+                let mut window = pidless_window(window_id);
+                window.pid = Some(7);
+                window.app_id = Some("gnome-text-editor".to_string());
+                window.backend = backend.to_string();
+                window
+            })
+        };
+        let target = |pid, window_id| WindowTarget {
+            app_id: Some("org.gnome.TextEditor".to_string()),
+            pid,
+            window_id,
+            ..Default::default()
+        };
+        let owner =
+            |backend, target| element_action_owner_from(Ok(listed(backend).into()), &target);
+        assert_eq!(
+            owner(GNOME_ATSPI_BACKEND, target(Some(7), None)),
+            Ok(ElementOwnerTarget::pid(Some(7)))
+        );
+        assert!(owner(GNOME_ATSPI_BACKEND, target(None, None)).is_err());
+        assert!(owner(GNOME_ATSPI_BACKEND, target(Some(7), Some(30))).is_err());
+        assert!(owner(GNOME_SHELL_EXTENSION_BACKEND, target(Some(7), None)).is_err());
+    }
+
+    #[test]
+    fn atspi_focus_cannot_unmask_the_input_indicator() {
+        let mut window = pidless_window(20);
+        window.pid = Some(42);
+        window.focused = true;
+        assert_eq!(indicator_focus_pid(&window), Some(42));
+        window.backend = GNOME_ATSPI_BACKEND.to_string();
+        assert_eq!(indicator_focus_pid(&window), None);
+    }
+
+    #[test]
+    fn a_window_listed_by_atspi_is_refused_before_a_capture_it_cannot_crop() {
+        let mut window = pidless_window(20);
+        assert!(ensure_window_can_be_cropped(&window).is_ok());
+        window.backend = GNOME_ATSPI_BACKEND.to_string();
+        let error = ensure_window_can_be_cropped(&window).unwrap_err();
+        assert!(
+            error.to_string().contains("setup_window_targeting"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn without_a_focused_window_only_atspi_asks_for_the_extension() {
+        let message = |backend| no_focused_window_message(backend);
+        assert!(message(GNOME_ATSPI_BACKEND).contains("setup_window_targeting"));
+        assert!(!message(GNOME_ATSPI_BACKEND).contains("pass a window target"));
+        assert!(message(GNOME_SHELL_EXTENSION_BACKEND).contains("pass a window target"));
+    }
+
+    #[test]
     fn unraised_target_window_crop_needs_focus() {
         let target = WindowTarget {
             window_id: Some(20),
@@ -27555,7 +29017,7 @@ mod post_action_capture_tests {
         let xdotool = dir.join("xdotool");
         std::fs::write(
             &xdotool,
-            "#!/bin/sh\nprintf 'xdotool\\n' >> \"$CUL_POST_ACTION_LOG\"\nexit \"${CUL_POST_ACTION_FAIL_INPUT:-0}\"\n",
+            "#!/bin/sh\n/bin/cat > /dev/null\nprintf 'xdotool\\n' >> \"$CUL_POST_ACTION_LOG\"\nexit \"${CUL_POST_ACTION_FAIL_INPUT:-0}\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&xdotool, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -27593,6 +29055,7 @@ case "$1" in
     printf '[{"address":"0x1","title":"Background","pid":%s,"at":[0,0],"size":[16,12],"monitor":0,"focusHistoryID":1},{"address":"0x2","title":"Foreground","pid":%s,"at":[8,8],"size":[32,24],"monitor":0,"focusHistoryID":0}]\n' "$CUL_POST_ACTION_WINDOW_PID" "$CUL_POST_ACTION_WINDOW_PID"
     ;;
   monitors) echo '[{"id":0,"x":0,"y":0,"scale":1}]' ;;
+  activewindow) echo '{"address":"0x2"}' ;;
   *) exit 1 ;;
 esac
 "#,
