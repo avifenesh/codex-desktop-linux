@@ -21,7 +21,7 @@ desktops, dependencies, permissions, and troubleshooting.
 
 ## Supported operations
 
-GNOME Wayland lists accessible windows without the Shell extension. Set `CODEX_COMPUTER_USE_GNOME_ALT_TAB=1` to allow foreground keyboard switching through the portal. This raises windows and holds Alt briefly. Leave the keyboard idle during switching. Input requires a fresh AT-SPI focus transition and another reachable window. With more than 19 listed windows, switching stops before pressing Alt to keep each hold under half a second. Use the extension for compositor verification.
+GNOME Wayland lists accessible windows without the Shell extension. Set `CODEX_COMPUTER_USE_GNOME_ALT_TAB=1` to allow foreground keyboard switching through the portal. This raises windows and holds Alt briefly. Leave the keyboard idle during switching. Input requires a fresh AT-SPI focus transition and another reachable window. For large lists the switcher uses single backward steps with Shift+Alt+Tab or Shift+Alt+Above_Tab. Without the matching shortcut, it stops if the next forward chord would exceed the safe tap budget. Each chord still has a half-second deadline. Use the extension for compositor verification.
 
 The embedded backend tracks standalone computer-use-linux v0.7.80. Input
 with a window target is refused when another window took the focus. GNOME
