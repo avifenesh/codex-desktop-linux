@@ -23,7 +23,7 @@ desktops, dependencies, permissions, and troubleshooting.
 
 GNOME Wayland lists accessible windows without the Shell extension. Set `CODEX_COMPUTER_USE_GNOME_ALT_TAB=1` to allow foreground keyboard switching through the portal. This raises windows and holds Alt briefly. Leave the keyboard idle during switching. Input requires a fresh AT-SPI focus transition and another reachable window. For large lists the switcher uses single backward steps with Shift+Alt+Tab or Shift+Alt+Above_Tab. Without the matching shortcut, it stops if the next forward chord would exceed the safe tap budget. Each chord still has a half-second deadline. Use the extension for compositor verification.
 
-The embedded backend tracks standalone computer-use-linux v0.7.81. Input
+The embedded backend tracks standalone computer-use-linux v0.7.82. Input
 with a window target is refused when another window took the focus. GNOME
 scaled pointer sessions use portal EIS regions when available and retain the
 legacy route when negotiation fails. Selkies containers can set `PIXELFLUX_CU`

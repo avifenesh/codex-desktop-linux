@@ -5,6 +5,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Sync Computer Use 0.7.82. Repeated GNOME setup leaves unchanged extension
+  files alone. GTK 4 button actions wait 300 ms after success so the next
+  input does not overtake the click.
+
 - Sync Computer Use 0.7.81. Warn when a hidden Hyprland window may show a stale frame. Let the opt-in GNOME keyboard switcher reach windows in large lists without lengthening the Alt hold.
 - Sync Computer Use 0.7.80. GNOME lists windows without the Shell extension and supports opt-in keyboard switching. Hyprland background captures wait for a fresh frame. Targeted drag checks focus before input.
 - Sync Computer Use 0.7.76. `get_app_state` takes `visible_only` to read only
