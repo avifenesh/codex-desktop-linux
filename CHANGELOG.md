@@ -5,6 +5,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- Sync Computer Use 0.7.83. Read independent accessibility properties of each node concurrently while preserving traversal order.
+
 - Sync Computer Use 0.7.82. Repeated GNOME setup leaves unchanged extension
   files alone. GTK 4 button actions wait 300 ms after success so the next
   input does not overtake the click.
